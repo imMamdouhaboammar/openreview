@@ -702,20 +702,29 @@ def cmd_repro(args) -> None:
 Case ID: {case_id}
 Title: {title}
 Symptom: {symptom}
+
+Oracle contract: exit 0 = PASS (defect absent), exit 1 = FAIL (defect
+reproduced by an implemented oracle), exit 2 = UNRESOLVED (oracle not
+implemented yet, or the harness itself failed). Only an implemented
+oracle may exit 1.
 """
 import sys
 
 def run_reproduction():
-    # Insert minimal reproduction code triggering the defect
+    # Return True when the defect condition is observed, False when absent.
     raise NotImplementedError("Implement minimal failure condition")
 
 if __name__ == "__main__":
     try:
-        run_reproduction()
-        sys.exit(0) # PASS
+        defect = run_reproduction()
+    except NotImplementedError as exc:
+        print(f"UNRESOLVED: reproduction not implemented: {{exc}}", file=sys.stderr)
+        sys.exit(2) # UNRESOLVED
     except Exception as exc:
-        print(f"Reproduction triggered: {{exc}}", file=sys.stderr)
-        sys.exit(1) # FAIL
+        # Unexpected harness errors are not evidence of the target defect.
+        print(f"UNRESOLVED: unexpected harness error: {{exc}}", file=sys.stderr)
+        sys.exit(2) # UNRESOLVED
+    sys.exit(1 if defect else 0) # FAIL if defect observed, else PASS
 '''
     elif args.template == "node":
         content = f'''#!/usr/bin/env node
@@ -724,19 +733,31 @@ if __name__ == "__main__":
  * Case ID: {case_id}
  * Title: {title}
  * Symptom: {symptom}
+ *
+ * Oracle contract: exit 0 = PASS (defect absent), exit 1 = FAIL (defect
+ * reproduced by an implemented oracle), exit 2 = UNRESOLVED (oracle not
+ * implemented yet, or the harness itself failed). Only an implemented
+ * oracle may exit 1.
  */
 
+class IncompleteReproduction extends Error {{}}
+
 function runReproduction() {{
-  // Insert minimal reproduction code triggering the defect
-  throw new Error("Implement minimal failure condition");
+  // Return true when the defect condition is observed, false when absent.
+  throw new IncompleteReproduction("Implement minimal failure condition");
 }}
 
 try {{
-  runReproduction();
-  process.exit(0); // PASS
+  const defect = runReproduction();
+  process.exit(defect ? 1 : 0); // FAIL if defect observed, else PASS
 }} catch (err) {{
-  console.error("Reproduction triggered:", err.message);
-  process.exit(1); // FAIL
+  if (err instanceof IncompleteReproduction) {{
+    console.error("UNRESOLVED: reproduction not implemented:", err.message);
+  }} else {{
+    // Unexpected harness errors are not evidence of the target defect.
+    console.error("UNRESOLVED: unexpected harness error:", err.message);
+  }}
+  process.exit(2); // UNRESOLVED
 }}
 '''
     else:
@@ -745,10 +766,20 @@ try {{
 # Case ID: {case_id}
 # Title: {title}
 # Symptom: {symptom}
+#
+# Oracle contract: exit 0 = PASS (defect absent), exit 1 = FAIL (defect
+# reproduced by an implemented oracle), exit 2 = UNRESOLVED (oracle not
+# implemented yet, or the harness itself failed). Only an implemented
+# oracle may exit 1.
 set -euo pipefail
 
-echo "Running reproduction..."
-exit 1
+run_reproduction() {{
+  # Return 1 only when the defect condition is observed, 0 when absent.
+  echo "UNRESOLVED: reproduction not implemented yet" >&2
+  return 2
+}}
+
+run_reproduction
 '''
     repro_file.write_text(content, encoding="utf-8")
     if args.template == "bash":

@@ -4,6 +4,8 @@ import io
 import json
 from pathlib import Path
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -218,6 +220,42 @@ class CliTests(unittest.TestCase):
         sh_file = Path(json.loads(out_bash)["reproducer"])
         self.assertTrue(sh_file.is_file())
         self.assertTrue(os.access(sh_file, os.X_OK))
+
+    def _run_generated(self, template, argv):
+        rc, out = invoke("repro", str(self.case), "--template", template)
+        self.assertEqual(0, rc)
+        generated = Path(json.loads(out)["reproducer"])
+        return subprocess.run([*argv, str(generated)], capture_output=True, text=True, timeout=30)
+
+    def test_unimplemented_repro_templates_are_unresolved(self):
+        # A fresh scaffold has no oracle yet: it must not claim FAIL (exit 1).
+        result = self._run_generated("python", [sys.executable])
+        self.assertEqual(2, result.returncode)
+        self.assertIn("UNRESOLVED", result.stderr)
+        if shutil.which("node"):
+            result = self._run_generated("node", ["node"])
+            self.assertEqual(2, result.returncode)
+            self.assertIn("UNRESOLVED", result.stderr)
+        result = self._run_generated("bash", ["bash"])
+        self.assertEqual(2, result.returncode)
+        self.assertIn("UNRESOLVED", result.stderr)
+
+    def test_implemented_python_oracle_outcomes(self):
+        rc, out = invoke("repro", str(self.case), "--template", "python")
+        self.assertEqual(0, rc)
+        generated = Path(json.loads(out)["reproducer"])
+        source = generated.read_text(encoding="utf-8")
+        placeholder = 'raise NotImplementedError("Implement minimal failure condition")'
+        self.assertIn(placeholder, source)
+        for body, expected in (("return True", 1), ("return False", 0),
+                               ('raise RuntimeError("boom")', 2)):
+            with self.subTest(body=body):
+                generated.write_text(source.replace(placeholder, body), encoding="utf-8")
+                result = subprocess.run([sys.executable, str(generated)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(expected, result.returncode)
+                if expected == 2:
+                    self.assertIn("UNRESOLVED", result.stderr)
 
     def test_html_report_generation(self):
         _, out = invoke("hypothesis", str(self.case), "--claim", "css collision", "--test", "inspect dom")
