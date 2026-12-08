@@ -422,7 +422,9 @@ For an operator-controlled local test only, explicitly approve the loopback orig
 # Probe a web application or PR preview for runtime bugs and accessibility defects
 openreview e2e find-errors --url http://localhost:3000 --depth 3
 
-# Validate an E2E replay manifest against a local or staging endpoint
+# Execute an E2E replay manifest against a local or staging endpoint (--url is
+# required: steps run against the target, observed semantic hashes and anchors
+# are compared, failures exit nonzero, and success prints REPLAY_EVIDENCE_JSON)
 openreview e2e run --test-name checkout_flow --url http://localhost:3000
 
 # Inspect or clean the replay cache

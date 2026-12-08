@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
 
     if let Commands::E2e { subcommand } = &cli.command {
         use openreview::cli::E2eSubcommands;
-        use openreview::e2e::{E2eSubsystem, ReplayEngine};
+        use openreview::e2e::{E2eSubsystem, ReplayEngine, ReplayPage};
         use std::path::PathBuf;
 
         let subsystem = E2eSubsystem::new();
@@ -190,36 +190,14 @@ async fn main() -> Result<()> {
                 );
 
                 let engine = ReplayEngine::new(PathBuf::from(cache_dir));
-                match engine.load_manifest(test_name)? {
-                    Some(manifest) => {
-                        println!(
-                            "\n┌──────────────────────────────────────────────────────────────────────────────┐"
-                        );
-                        println!(
-                            "│  ✅ REPLAY EXECUTION VERIFIED                                                │"
-                        );
-                        println!(
-                            "├──────────────────────────────────────────────────────────────────────────────┤"
-                        );
-                        println!("│  • Recorded At : {:<59} │", manifest.recorded_at);
-                        println!(
-                            "│  • Replay Steps: {:<59} │",
-                            format!("{} total atomic steps", manifest.steps.len())
-                        );
-                        println!(
-                            "│  • Verification: {:<59} │",
-                            "Deterministic match against semantic hash"
-                        );
-                        println!(
-                            "└──────────────────────────────────────────────────────────────────────────────┘"
-                        );
-                    }
+                let manifest = match engine.load_manifest(test_name)? {
+                    Some(manifest) => manifest,
                     None => {
                         println!(
                             "\n┌──────────────────────────────────────────────────────────────────────────────┐"
                         );
                         println!(
-                            "│  ⚠️  MANIFEST NOT FOUND                                                      │"
+                            "│  ❌ MANIFEST NOT FOUND                                                       │"
                         );
                         println!(
                             "├──────────────────────────────────────────────────────────────────────────────┤"
@@ -235,6 +213,90 @@ async fn main() -> Result<()> {
                         println!(
                             "└──────────────────────────────────────────────────────────────────────────────┘"
                         );
+                        return Err(AppError::Workflow(format!(
+                            "Replay manifest not found for test '{test_name}' in {cache_dir}"
+                        )));
+                    }
+                };
+
+                // Loading a manifest is not execution: replay it against the
+                // live target and only report success on executed evidence.
+                let target = url.as_deref().ok_or_else(|| {
+                    AppError::Workflow(
+                        "e2e run requires --url <target> to execute the replay against".to_string(),
+                    )
+                })?;
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| AppError::Workflow(format!("Replay HTTP client: {e}")))?;
+                let report = engine
+                    .execute_replay(&manifest, target, move |fetch_url: String| {
+                        let client = client.clone();
+                        async move {
+                            let response = client.get(&fetch_url).send().await.map_err(|e| {
+                                AppError::Workflow(format!("GET {fetch_url} failed: {e}"))
+                            })?;
+                            let status = response.status().as_u16();
+                            let body = response.text().await.map_err(|e| {
+                                AppError::Workflow(format!("GET {fetch_url} body: {e}"))
+                            })?;
+                            Ok(ReplayPage { status, body })
+                        }
+                    })
+                    .await;
+
+                match report {
+                    Ok(report) => {
+                        println!(
+                            "\n┌──────────────────────────────────────────────────────────────────────────────┐"
+                        );
+                        println!(
+                            "│  ✅ REPLAY EXECUTION VERIFIED                                                │"
+                        );
+                        println!(
+                            "├──────────────────────────────────────────────────────────────────────────────┤"
+                        );
+                        println!("│  • Recorded At : {:<59} │", manifest.recorded_at);
+                        println!(
+                            "│  • Target      : {:<59} │",
+                            truncate_with_ellipsis(&report.target_url, 59)
+                        );
+                        println!(
+                            "│  • Steps Run   : {:<59} │",
+                            format!(
+                                "{} of {} recorded steps executed",
+                                report.steps_executed,
+                                manifest.steps.len()
+                            )
+                        );
+                        println!(
+                            "│  • Verification: {:<59} │",
+                            "Observed pre/post semantic hashes and anchors matched"
+                        );
+                        println!(
+                            "└──────────────────────────────────────────────────────────────────────────────┘"
+                        );
+                        if let Ok(json) = serde_json::to_string(&report) {
+                            println!("REPLAY_EVIDENCE_JSON: {json}");
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "\n┌──────────────────────────────────────────────────────────────────────────────┐"
+                        );
+                        println!(
+                            "│  ❌ REPLAY EXECUTION FAILED                                                  │"
+                        );
+                        println!(
+                            "├──────────────────────────────────────────────────────────────────────────────┤"
+                        );
+                        let disp_err = truncate_with_ellipsis(&e.to_string(), 74);
+                        println!("│  {:<74} │", disp_err);
+                        println!(
+                            "└──────────────────────────────────────────────────────────────────────────────┘"
+                        );
+                        return Err(e);
                     }
                 }
             }
