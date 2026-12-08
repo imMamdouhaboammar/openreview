@@ -1,10 +1,26 @@
 # Build on the isolated, rootless Docker daemon used for untrusted job execution.
 # Keep build/test executables in the job image, not the credential-bearing service.
+
+# The verification gate runs `openreview e2e run` inside this image, so the
+# binary it invokes must be built and installed here, from this source tree.
+FROM rust:1.99-bookworm AS openreview-builder
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY action.yml ./action.yml
+COPY examples ./examples
+
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev cmake && rm -rf /var/lib/apt/lists/*
+RUN cargo build --release
+
 FROM rust:1.99-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git bash curl nodejs npm golang-go python3 python3-pytest \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=openreview-builder /app/target/release/openreview /usr/local/bin/openreview
 
 # Safe for ad-hoc inspection even outside the rootless production driver.
 # The driver explicitly uses --user=0:0, which maps to its non-root host UID.

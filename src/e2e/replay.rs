@@ -36,6 +36,28 @@ pub struct ReplayManifest {
     pub steps: Vec<RecordedStep>,
 }
 
+/// Prefix of the one machine-readable line `openreview e2e run` prints for a
+/// verified manifest; the Fix verification gate accepts E2E evidence only in
+/// this form, never from the human-readable banner.
+pub const E2E_RESULT_LINE_PREFIX: &str = "OPENREVIEW_E2E_RESULT ";
+
+impl ReplayManifest {
+    /// Structured verification evidence for this manifest, or `None` when it
+    /// records zero steps — an empty manifest verifies nothing.
+    pub fn verification_result_line(&self) -> Option<String> {
+        if self.steps.is_empty() {
+            return None;
+        }
+        let payload = serde_json::json!({
+            "test_name": self.test_name,
+            "target": self.initial_route,
+            "steps": self.steps.len(),
+            "outcome": "verified",
+        });
+        Some(format!("{E2E_RESULT_LINE_PREFIX}{payload}"))
+    }
+}
+
 /// ACID Replay Engine with atomic disk persistence and monotonic deadline polling.
 pub struct ReplayEngine {
     cache_dir: PathBuf,

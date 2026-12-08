@@ -172,9 +172,13 @@ impl ProjectVerifier {
             commands.push(("Pytest".to_string(), "pytest".to_string()));
         }
 
-        if dir.join(".openreview").join("e2e-cache").exists()
-            || dir.join("e2e.config.ts").exists()
-            || dir.join("playwright.config.ts").exists()
+        // Only a runnable manifest makes the E2E command a real check: a
+        // config marker alone would manufacture a command that cannot pass.
+        if dir
+            .join(".openreview")
+            .join("e2e-cache")
+            .join("pr_verification.replay.json")
+            .exists()
         {
             commands.push((
                 "OpenReview E2E".to_string(),
@@ -208,9 +212,20 @@ fn evidence_of_executed_tests(name: &str, stdout: &str, stderr: &str) -> bool {
         });
     }
     if name == "OpenReview E2E" {
-        return combined.contains("Replay successfully validated")
-            || combined.contains("Total Steps:")
-            || combined.contains("Semantic Interactive Elements Discovered:");
+        // Accept only the CLI's structured result line with a positive
+        // executed step count; banners and prose are not evidence.
+        return combined.lines().any(|line| {
+            line.trim()
+                .strip_prefix(crate::e2e::replay::E2E_RESULT_LINE_PREFIX)
+                .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+                .is_some_and(|result| {
+                    result["outcome"] == "verified"
+                        && result["steps"].as_u64().is_some_and(|steps| steps > 0)
+                        && result["test_name"]
+                            .as_str()
+                            .is_some_and(|name| !name.is_empty())
+                })
+        });
     }
     combined.lines().any(|line| {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -361,6 +376,124 @@ mod tests {
                 "false positive evidence for {runner}"
             );
         }
+    }
+
+    #[test]
+    fn e2e_evidence_requires_the_structured_result_line_with_executed_steps() {
+        let structured = "OPENREVIEW_E2E_RESULT {\"test_name\":\"pr_verification\",\"target\":\"/cart\",\"steps\":3,\"outcome\":\"verified\"}";
+        assert!(evidence_of_executed_tests("OpenReview E2E", structured, ""));
+        // The human banner alone is not proof: it is printed from the same
+        // manifest load and carries no machine-readable step evidence.
+        let banner = "REPLAY EXECUTION VERIFIED\nReplay Steps: 3 total atomic steps";
+        assert!(!evidence_of_executed_tests("OpenReview E2E", banner, ""));
+        assert!(!evidence_of_executed_tests(
+            "OpenReview E2E",
+            "MANIFEST NOT FOUND",
+            ""
+        ));
+        let zero_steps = "OPENREVIEW_E2E_RESULT {\"test_name\":\"pr_verification\",\"target\":\"/cart\",\"steps\":0,\"outcome\":\"verified\"}";
+        assert!(!evidence_of_executed_tests(
+            "OpenReview E2E",
+            zero_steps,
+            ""
+        ));
+        let failed = "OPENREVIEW_E2E_RESULT {\"test_name\":\"pr_verification\",\"target\":\"/cart\",\"steps\":3,\"outcome\":\"failed\"}";
+        assert!(!evidence_of_executed_tests("OpenReview E2E", failed, ""));
+    }
+
+    #[test]
+    fn e2e_command_is_detected_only_when_a_runnable_manifest_exists() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("playwright.config.ts"), "export default {}").unwrap();
+        let commands = ProjectVerifier::detect_test_commands(dir.path());
+        assert!(
+            commands.iter().all(|(name, _)| name != "OpenReview E2E"),
+            "config marker without a manifest must not manufacture an E2E command: {commands:?}"
+        );
+
+        let cache = dir.path().join(".openreview").join("e2e-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("pr_verification.replay.json"), "{}").unwrap();
+        let commands = ProjectVerifier::detect_test_commands(dir.path());
+        assert!(
+            commands.iter().any(|(name, cmd)| name == "OpenReview E2E"
+                && cmd == "openreview e2e run --test-name pr_verification"),
+            "runnable manifest must add the E2E command: {commands:?}"
+        );
+    }
+
+    struct E2eGateSandbox {
+        root: tempfile::TempDir,
+        e2e_output: String,
+    }
+
+    #[async_trait]
+    impl SandboxInstance for E2eGateSandbox {
+        async fn run_command(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        async fn run_bash(&self, _: &str) -> Result<CommandOutput> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        async fn run_verification(&self, command: &str) -> Result<CommandOutput> {
+            let stdout = if command.starts_with("openreview e2e") {
+                self.e2e_output.clone()
+            } else {
+                "running 1 test\ntest result: ok. 1 passed; 0 failed".to_string()
+            };
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        async fn read_file(&self, _: &str) -> Result<String> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        async fn write_file(&self, _: &str, _: &str) -> Result<()> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        async fn has_uncommitted_changes(&self) -> Result<bool> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        async fn commit_and_push(&self, _: &str, _: &str) -> Result<()> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+
+        fn work_dir(&self) -> &Path {
+            self.root.path()
+        }
+    }
+
+    fn e2e_fixture(e2e_output: String) -> E2eGateSandbox {
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        let cache = root.path().join(".openreview").join("e2e-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("pr_verification.replay.json"), "{}").unwrap();
+        E2eGateSandbox { root, e2e_output }
+    }
+
+    #[tokio::test]
+    async fn e2e_enabled_fixture_passes_gate_only_with_structured_evidence() {
+        let sandbox = e2e_fixture(
+            "OPENREVIEW_E2E_RESULT {\"test_name\":\"pr_verification\",\"target\":\"/cart\",\"steps\":2,\"outcome\":\"verified\"}"
+                .to_string(),
+        );
+        let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
+        assert!(report.all_passed, "checks: {:?}", report.checks);
+        assert_eq!(report.outcome, VerificationOutcome::Passed);
+
+        let sandbox = e2e_fixture("REPLAY EXECUTION VERIFIED".to_string());
+        let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
+        assert!(!report.all_passed);
+        assert_ne!(report.outcome, VerificationOutcome::Passed);
     }
 
     #[test]

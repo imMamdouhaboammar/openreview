@@ -192,6 +192,13 @@ async fn main() -> Result<()> {
                 let engine = ReplayEngine::new(PathBuf::from(cache_dir));
                 match engine.load_manifest(test_name)? {
                     Some(manifest) => {
+                        // Zero recorded steps verify nothing; fail closed
+                        // instead of printing a success banner.
+                        let result_line = manifest.verification_result_line().ok_or_else(|| {
+                            AppError::Workflow(format!(
+                                "Replay manifest for test '{test_name}' contains zero steps; nothing was verified"
+                            ))
+                        })?;
                         println!(
                             "\n┌──────────────────────────────────────────────────────────────────────────────┐"
                         );
@@ -213,6 +220,7 @@ async fn main() -> Result<()> {
                         println!(
                             "└──────────────────────────────────────────────────────────────────────────────┘"
                         );
+                        println!("{result_line}");
                     }
                     None => {
                         println!(
@@ -235,6 +243,11 @@ async fn main() -> Result<()> {
                         println!(
                             "└──────────────────────────────────────────────────────────────────────────────┘"
                         );
+                        // A missing manifest is a failed verification, not a
+                        // successful run: exit non-zero so gates cannot pass.
+                        return Err(AppError::Workflow(format!(
+                            "No cached replay manifest found for test '{test_name}' in {cache_dir}"
+                        )));
                     }
                 }
             }
