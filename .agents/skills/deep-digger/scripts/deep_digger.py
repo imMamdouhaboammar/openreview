@@ -411,13 +411,17 @@ def cmd_flake(args) -> None:
     passes = sum(1 for r in runs if r["verdict"] == "PASS")
     unresolved = sum(1 for r in runs if r["verdict"] == "UNRESOLVED")
     failure_rate = fails / args.repeats
+    conclusive = passes + fails
 
-    if failure_rate == 1.0:
-        classification = "DETERMINISTIC_FAILURE"
-    elif failure_rate == 0.0:
-        classification = "ZERO_FAILURE"
+    # No failures is evidence of stability only when a run actually concluded.
+    if conclusive == 0:
+        classification = "INCONCLUSIVE"
     elif unresolved > 0:
         classification = "UNSTABLE_ENVIRONMENT"
+    elif fails == conclusive:
+        classification = "DETERMINISTIC_FAILURE"
+    elif fails == 0:
+        classification = "ZERO_FAILURE"
     else:
         classification = "INTERMITTENT_FLAKE"
 
@@ -427,6 +431,7 @@ def cmd_flake(args) -> None:
         "fails": fails,
         "passes": passes,
         "unresolved": unresolved,
+        "conclusive_runs": conclusive,
         "empirical_failure_rate": round(failure_rate, 4),
         "classification": classification,
         "command_sha256": fingerprint(json.dumps(argv, ensure_ascii=False).encode()),
@@ -438,7 +443,7 @@ def cmd_flake(args) -> None:
         "hypothesis": args.hypothesis,
         "kind": "observation",
         "effect": "supports" if failure_rate > 0 else "neutral",
-        "note": f"Flake analysis: {classification} (failure_rate={failure_rate:.1%}, runs={args.repeats})",
+        "note": f"Flake analysis: {classification} (failure_rate={failure_rate:.1%}, runs={args.repeats}, conclusive={conclusive}, unresolved={unresolved})",
         "source": None,
         "sha256": None,
         "created_at": utc_now(),

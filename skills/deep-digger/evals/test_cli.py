@@ -206,6 +206,56 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0.0, result["empirical_failure_rate"])
         self.assertEqual("ZERO_FAILURE", result["classification"])
 
+    def _flake_result(self, hid, command, repeats="3"):
+        rc, out = invoke("flake", str(self.case), "--hypothesis", hid, "--repeats", repeats, "--allow-exec",
+                         "--", *command)
+        self.assertEqual(0, rc)
+        return json.loads(out)
+
+    def _stateful_oracle(self, codes):
+        script = self.root / "stateful_oracle.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "counter = Path(sys.argv[1])\n"
+            "n = int(counter.read_text()) if counter.exists() else 0\n"
+            "counter.write_text(str(n + 1))\n"
+            f"sys.exit([{codes}][n])\n", encoding="utf-8")
+        return [sys.executable, str(script), str(self.root / "counter.txt")]
+
+    def test_flake_all_unresolved_is_inconclusive_not_zero_failure(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "missing tool", "--test", "run oracle")
+        hid = json.loads(out)["id"]
+        result = self._flake_result(hid, [str(self.root / "missing-oracle")])
+        self.assertEqual(0, result["passes"])
+        self.assertEqual(3, result["unresolved"])
+        self.assertEqual(0, result["conclusive_runs"])
+        self.assertEqual("INCONCLUSIVE", result["classification"])
+
+    def test_flake_mixed_pass_unresolved_is_not_zero_failure(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "flaky env", "--test", "run oracle")
+        hid = json.loads(out)["id"]
+        result = self._flake_result(hid, self._stateful_oracle("0, 2, 0"))
+        self.assertEqual(2, result["passes"])
+        self.assertEqual(1, result["unresolved"])
+        self.assertEqual("UNSTABLE_ENVIRONMENT", result["classification"])
+
+    def test_flake_all_fail_is_deterministic_failure(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "always broken", "--test", "run oracle")
+        hid = json.loads(out)["id"]
+        result = self._flake_result(hid, [sys.executable, "-c", "import sys; sys.exit(1)"])
+        self.assertEqual(1.0, result["empirical_failure_rate"])
+        self.assertEqual("DETERMINISTIC_FAILURE", result["classification"])
+
+    def test_flake_mixed_pass_fail_is_intermittent(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "race", "--test", "run oracle")
+        hid = json.loads(out)["id"]
+        result = self._flake_result(hid, self._stateful_oracle("0, 1, 0"))
+        self.assertEqual(2, result["passes"])
+        self.assertEqual(1, result["fails"])
+        self.assertEqual(0, result["unresolved"])
+        self.assertEqual("INTERMITTENT_FLAKE", result["classification"])
+
     def test_repro_command_generates_template(self):
         rc, out = invoke("repro", str(self.case), "--template", "python")
         self.assertEqual(0, rc)
