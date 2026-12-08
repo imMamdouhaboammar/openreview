@@ -2,7 +2,90 @@ use crate::e2e::actions::{E2eAction, Locator};
 use crate::e2e::normalizer::SemanticNormalizer;
 use crate::e2e::pruner::DomPruner;
 use crate::e2e::security::SecuritySanitizer;
+use regex::Regex;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::sync::LazyLock;
+
+static HREF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bhref\s*=\s*["']([^"'#\s]+)["']"#).expect("valid href regex")
+});
+
+/// Hard bound on routes one find-errors run may fetch, regardless of depth.
+pub const MAX_EXPLORED_ROUTES: usize = 50;
+
+/// One actually executed route check: a URL that was really fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCheck {
+    pub url: String,
+    pub depth: usize,
+    pub status: Option<u16>,
+    pub error: Option<String>,
+}
+
+impl RouteCheck {
+    pub fn is_failure(&self) -> bool {
+        self.error.is_some()
+            || self
+                .status
+                .is_some_and(|status| (400..600).contains(&status))
+    }
+}
+
+/// Truthful outcome of a route exploration: clean requires executed checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorationOutcome {
+    Passed,
+    Failed,
+    Incomplete,
+}
+
+/// Evidence collected by bounded same-origin route exploration.
+#[derive(Debug, Clone)]
+pub struct RouteExploration {
+    pub checks: Vec<RouteCheck>,
+    pub failures: Vec<RouteCheck>,
+    /// True when the route cap stopped exploration before the frontier emptied.
+    pub truncated: bool,
+    pub root_html: String,
+    pub first_failure_html: String,
+    pub causal_ran: bool,
+    pub minimized_steps: Vec<E2eAction>,
+}
+
+impl RouteExploration {
+    pub fn outcome(&self) -> ExplorationOutcome {
+        if !self.failures.is_empty() {
+            ExplorationOutcome::Failed
+        } else if self.truncated || self.checks.is_empty() {
+            // Zero executed checks, or an unfinished frontier, can never be clean.
+            ExplorationOutcome::Incomplete
+        } else {
+            ExplorationOutcome::Passed
+        }
+    }
+}
+
+/// Extract same-origin navigable links from `html`, resolved against `base`.
+/// Fragments are dropped and duplicates removed, preserving document order.
+pub fn extract_same_origin_links(html: &str, base: &Url) -> Vec<Url> {
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for capture in HREF_RE.captures_iter(html) {
+        let Ok(mut resolved) = base.join(&capture[1]) else {
+            continue;
+        };
+        if !matches!(resolved.scheme(), "http" | "https") || resolved.origin() != base.origin() {
+            continue;
+        }
+        resolved.set_fragment(None);
+        if seen.insert(resolved.as_str().to_string()) {
+            links.push(resolved);
+        }
+    }
+    links
+}
 
 /// Severity of an E2E finding.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +183,33 @@ impl E2eFinding {
         self.suggested_fix_diff
             .as_ref()
             .map(|diff| format!("```suggestion\n{diff}\n```"))
+    }
+}
+
+async fn fetch_route(client: &reqwest::Client, url: &Url, depth: usize) -> (RouteCheck, String) {
+    let mut check = RouteCheck {
+        url: url.as_str().to_string(),
+        depth,
+        status: None,
+        error: None,
+    };
+    match client.get(url.clone()).send().await {
+        Ok(response) => {
+            check.status = Some(response.status().as_u16());
+            let html = response.text().await.unwrap_or_default();
+            (check, html)
+        }
+        Err(error) => {
+            check.error = Some(error.to_string());
+            (check, String::new())
+        }
+    }
+}
+
+async fn route_still_fails(client: &reqwest::Client, url: &str) -> bool {
+    match client.get(url).send().await {
+        Ok(response) => response.status().is_client_error() || response.status().is_server_error(),
+        Err(_) => true,
     }
 }
 
@@ -242,6 +352,117 @@ impl E2eErrorFinder {
         let mut result = prefix;
         result.extend(to_minimize);
         result
+    }
+
+    /// Bounded breadth-first exploration of same-origin linked routes.
+    ///
+    /// Fetches the root, then links discovered on fetched pages, up to
+    /// `depth` hops and [`MAX_EXPLORED_ROUTES`] total checks. Redirects are
+    /// not followed, so a same-origin page cannot bounce the crawl off-site.
+    /// With `causal`, reproduced failures are minimized with ddmin against
+    /// a live oracle that re-fetches candidate routes.
+    pub async fn explore_routes(
+        &self,
+        root_url: &str,
+        depth: usize,
+        causal: bool,
+    ) -> RouteExploration {
+        let mut report = RouteExploration {
+            checks: Vec::new(),
+            failures: Vec::new(),
+            truncated: false,
+            root_html: String::new(),
+            first_failure_html: String::new(),
+            causal_ran: false,
+            minimized_steps: Vec::new(),
+        };
+        let Ok(root) = Url::parse(root_url) else {
+            report.checks.push(RouteCheck {
+                url: root_url.to_string(),
+                depth: 0,
+                status: None,
+                error: Some("invalid target URL".to_string()),
+            });
+            report.failures = report.checks.clone();
+            return report;
+        };
+        let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                report.checks.push(RouteCheck {
+                    url: root_url.to_string(),
+                    depth: 0,
+                    status: None,
+                    error: Some(error.to_string()),
+                });
+                report.failures = report.checks.clone();
+                return report;
+            }
+        };
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut frontier: VecDeque<(Url, usize)> = VecDeque::new();
+        visited.insert(root.as_str().to_string());
+        frontier.push_back((root.clone(), 0));
+
+        while let Some((url, level)) = frontier.pop_front() {
+            if report.checks.len() >= MAX_EXPLORED_ROUTES {
+                report.truncated = true;
+                break;
+            }
+            let (check, html) = fetch_route(&client, &url, level).await;
+            if check.url == root.as_str() {
+                report.root_html = html.clone();
+            }
+            if check.is_failure() && report.first_failure_html.is_empty() {
+                report.first_failure_html = html.clone();
+            }
+            if check.is_failure() {
+                report.failures.push(check.clone());
+            }
+            report.checks.push(check);
+            if level < depth {
+                for link in extract_same_origin_links(&html, &url) {
+                    if visited.insert(link.as_str().to_string()) {
+                        frontier.push_back((link, level + 1));
+                    }
+                }
+            }
+        }
+        if !frontier.is_empty() && report.checks.len() >= MAX_EXPLORED_ROUTES {
+            report.truncated = true;
+        }
+
+        if causal && !report.failures.is_empty() {
+            let mut sequence = vec![E2eAction::Navigate {
+                url: root.as_str().to_string(),
+            }];
+            sequence.extend(report.failures.iter().map(|failure| E2eAction::Navigate {
+                url: failure.url.clone(),
+            }));
+            let oracle_client = client.clone();
+            report.minimized_steps = self
+                .minimize_failing_sequence(&sequence, move |steps| {
+                    let oracle_client = oracle_client.clone();
+                    async move {
+                        // The oracle holds only if a non-anchor navigation still fails live.
+                        for step in steps.iter().skip(1) {
+                            if let E2eAction::Navigate { url } = step
+                                && route_still_fails(&oracle_client, url).await
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    }
+                })
+                .await;
+            report.causal_ran = true;
+        }
+        report
     }
 
     /// Build a complete, evidence-gated E2eFinding from failure artifacts.

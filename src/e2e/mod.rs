@@ -9,7 +9,10 @@ pub mod settlement;
 pub mod text;
 
 pub use actions::{ActionEngine, ActionResult, E2eAction, Locator};
-pub use finder::{E2eErrorFinder, E2eFinding, FindingSeverity};
+pub use finder::{
+    E2eErrorFinder, E2eFinding, ExplorationOutcome, FindingSeverity, RouteCheck, RouteExploration,
+    extract_same_origin_links,
+};
 pub use normalizer::SemanticNormalizer;
 pub use pruner::{DomPruner, SemanticElement};
 pub use replay::{RecordedStep, ReplayAnchor, ReplayEngine, ReplayManifest};

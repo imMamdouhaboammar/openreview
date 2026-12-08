@@ -419,7 +419,14 @@ For an operator-controlled local test only, explicitly approve the loopback orig
 ### CLI Usage
 
 ```bash
-# Probe a web application or PR preview for runtime bugs and accessibility defects
+# Probe a web application or PR preview for runtime bugs and accessibility defects.
+# find-errors actually fetches same-origin linked routes up to --depth hops
+# (max 50 routes, redirects not followed) and reports per-route evidence:
+# VERIFIED CLEAN only after executed checks pass (exit 0), BLOCKER findings
+# for 4xx/5xx or unreachable linked routes (exit 1), and UNVERIFIED /
+# INCOMPLETE when exploration is truncated (exit 2). With --causal, the
+# ddmin minimizer runs only on reproduced route failures, against a live
+# re-fetch oracle.
 openreview e2e find-errors --url http://localhost:3000 --depth 3
 
 # Validate an E2E replay manifest against a local or staging endpoint

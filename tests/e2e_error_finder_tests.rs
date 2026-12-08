@@ -368,3 +368,250 @@ fn test_e2e_subsystem_facade_integrity() {
         .normalize_text("Ticket TASK-123 generated");
     assert_eq!(normalized, "Ticket [MINTED_ID] generated");
 }
+
+// ---------- Issue #13: find-errors must explore linked routes ----------
+
+use openreview::e2e::finder::ExplorationOutcome;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener as StdTcpListener;
+use std::sync::Mutex;
+
+/// Minimal HTTP fixture: serves `routes` (path -> (status, body)) and counts hits.
+struct FixtureServer {
+    base: String,
+    hits: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+fn spawn_fixture(routes: Vec<(&str, u16, &str)>) -> FixtureServer {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes: HashMap<String, (u16, String)> = routes
+        .into_iter()
+        .map(|(p, s, b)| (p.to_string(), (s, b.to_string())))
+        .collect();
+    let routes = Arc::new(routes);
+    let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hits_clone = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let routes = Arc::clone(&routes);
+            let hits = Arc::clone(&hits_clone);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    return;
+                }
+                // Drain headers.
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+                let (status, body) = routes.get(&path).cloned().unwrap_or((404, String::new()));
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    FixtureServer {
+        base: format!("http://{addr}"),
+        hits,
+    }
+}
+
+impl FixtureServer {
+    fn hits(&self, path: &str) -> usize {
+        *self.hits.lock().unwrap().get(path).unwrap_or(&0)
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
+#[tokio::test]
+async fn find_errors_reports_broken_linked_route() {
+    let server = spawn_fixture(vec![
+        (
+            "/",
+            200,
+            r#"<a href="/missing">Broken</a><a href="/ok">Ok</a>"#,
+        ),
+        ("/ok", 200, "<h1>ok</h1>"),
+        ("/missing", 404, ""),
+    ]);
+    let finder = E2eErrorFinder::new();
+    let report = finder.explore_routes(&server.url("/"), 3, false).await;
+    assert_eq!(report.outcome(), ExplorationOutcome::Failed);
+    assert!(
+        server.hits("/missing") >= 1,
+        "linked route was never fetched"
+    );
+    let failure = report
+        .failures
+        .iter()
+        .find(|f| f.url.ends_with("/missing"))
+        .expect("broken linked route must be a failure");
+    assert_eq!(failure.status, Some(404));
+    assert!(report.checks.len() >= 3, "root + both links executed");
+}
+
+#[tokio::test]
+async fn find_errors_healthy_routes_pass_with_executed_checks() {
+    let server = spawn_fixture(vec![
+        (
+            "/",
+            200,
+            r#"<a href="/ok">Ok</a><a href="/about">About</a>"#,
+        ),
+        ("/ok", 200, "<h1>ok</h1>"),
+        ("/about", 200, "<h1>about</h1>"),
+    ]);
+    let finder = E2eErrorFinder::new();
+    let report = finder.explore_routes(&server.url("/"), 2, false).await;
+    assert_eq!(report.outcome(), ExplorationOutcome::Passed);
+    assert_eq!(report.checks.len(), 3);
+    assert!(report.failures.is_empty());
+}
+
+#[tokio::test]
+async fn find_errors_depth_bounds_actual_exploration() {
+    let routes = vec![
+        ("/", 200, r#"<a href="/a">A</a>"#),
+        ("/a", 200, r#"<a href="/missing">Broken</a>"#),
+        ("/missing", 404, ""),
+    ];
+    let shallow_server = spawn_fixture(routes.clone());
+    let finder = E2eErrorFinder::new();
+    let shallow = finder
+        .explore_routes(&shallow_server.url("/"), 1, false)
+        .await;
+    assert_eq!(
+        shallow_server.hits("/missing"),
+        0,
+        "depth 1 must not fetch depth-2 routes"
+    );
+    assert_eq!(shallow.outcome(), ExplorationOutcome::Passed);
+
+    let deep_server = spawn_fixture(routes);
+    let deep = finder.explore_routes(&deep_server.url("/"), 2, false).await;
+    assert!(deep_server.hits("/missing") >= 1);
+    assert_eq!(deep.outcome(), ExplorationOutcome::Failed);
+}
+
+#[tokio::test]
+async fn find_errors_never_traverses_cross_origin() {
+    let server = spawn_fixture(vec![(
+        "/",
+        200,
+        r#"<a href="http://127.0.0.1:1/evil">Other port</a><a href="https://example.com/x">Other host</a>"#,
+    )]);
+    let finder = E2eErrorFinder::new();
+    let report = finder.explore_routes(&server.url("/"), 3, false).await;
+    assert_eq!(report.checks.len(), 1, "only the root may be checked");
+    assert_eq!(report.outcome(), ExplorationOutcome::Passed);
+}
+
+#[tokio::test]
+async fn find_errors_causal_minimizer_runs_only_on_failures() {
+    let server = spawn_fixture(vec![
+        ("/", 200, r#"<a href="/m1">1</a><a href="/m2">2</a>"#),
+        ("/m1", 404, ""),
+        ("/m2", 500, ""),
+    ]);
+    let finder = E2eErrorFinder::new();
+    let report = finder.explore_routes(&server.url("/"), 1, true).await;
+    assert_eq!(report.outcome(), ExplorationOutcome::Failed);
+    assert!(
+        report.causal_ran,
+        "causal minimizer must run on reproduced failures"
+    );
+    // ddmin reduces Navigate(root) + 2 failing navigations to root + 1 failing route.
+    assert_eq!(report.minimized_steps.len(), 2);
+}
+
+#[test]
+fn cli_find_errors_fails_on_broken_linked_route() {
+    let server = spawn_fixture(vec![
+        ("/", 200, r#"<a href="/missing">Broken</a>"#),
+        ("/missing", 404, ""),
+    ]);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openreview"))
+        .args([
+            "e2e",
+            "find-errors",
+            "--url",
+            &server.url("/"),
+            "--depth",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "broken route must exit nonzero:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("BLOCKER"),
+        "must report a blocker:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("/missing"),
+        "must name the broken route:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("VERIFIED CLEAN"),
+        "must not claim clean:\n{stdout}"
+    );
+}
+
+#[test]
+fn cli_find_errors_healthy_target_reports_executed_checks() {
+    let server = spawn_fixture(vec![
+        ("/", 200, r#"<a href="/ok">Ok</a>"#),
+        ("/ok", 200, "<h1>ok</h1>"),
+    ]);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openreview"))
+        .args([
+            "e2e",
+            "find-errors",
+            "--url",
+            &server.url("/"),
+            "--depth",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "healthy target must exit zero:\n{stdout}"
+    );
+    assert!(stdout.contains("VERIFIED CLEAN"), "{stdout}");
+    assert!(
+        stdout.contains("2 route checks executed"),
+        "clean claim must cite executed checks:\n{stdout}"
+    );
+}

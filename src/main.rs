@@ -83,36 +83,123 @@ async fn main() -> Result<()> {
                     "\n⚡ Probing endpoint for network faults, broken routes, and DOM regressions..."
                 );
 
-                let client = reqwest::Client::new();
-                match client.get(url).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let html = resp.text().await.unwrap_or_default();
-                        let elements = subsystem.pruner.extract_semantic_tree(&html);
+                let exploration = finder.explore_routes(url, *depth, *causal).await;
+                let root_check = exploration.checks.first();
+                let root_error = root_check.and_then(|check| check.error.clone());
 
+                if let Some(err_msg) = root_error {
+                    println!(
+                        "\n┌──────────────────────────────────────────────────────────────────────────────┐"
+                    );
+                    println!(
+                        "│  ❌ TARGET CONNECTION FAILURE                                                │"
+                    );
+                    println!(
+                        "├──────────────────────────────────────────────────────────────────────────────┤"
+                    );
+                    let disp_err = truncate_with_ellipsis(&err_msg, 66);
+                    let disp_url = truncate_with_ellipsis(url, 66);
+                    println!("│  Target: {:<67} │", disp_url);
+                    println!("│  Error : {:<67} │", disp_err);
+                    println!(
+                        "└──────────────────────────────────────────────────────────────────────────────┘"
+                    );
+                } else {
+                    use openreview::e2e::ExplorationOutcome;
+                    let root_status = root_check.and_then(|check| check.status).unwrap_or(0);
+                    let elements = subsystem
+                        .pruner
+                        .extract_semantic_tree(&exploration.root_html);
+                    println!(
+                        "\n┌──────────────────────────────────────────────────────────────────────────────┐"
+                    );
+                    println!(
+                        "│  📊 TARGET AUDIT SCORECARD                                                   │"
+                    );
+                    println!(
+                        "├──────────────────────────────────────────────────────────────────────────────┤"
+                    );
+                    println!(
+                        "│  • HTTP Status Code  : {:<53} │",
+                        format!("{root_status}")
+                    );
+                    println!(
+                        "│  • Semantic Tree     : {:<53} │",
+                        format!("{} interactive elements extracted", elements.len())
+                    );
+                    println!(
+                        "│  • Routes Checked    : {:<53} │",
+                        format!(
+                            "{} executed checks, {} failures",
+                            exploration.checks.len(),
+                            exploration.failures.len()
+                        )
+                    );
+                    for check in &exploration.checks {
+                        let outcome = match &check.error {
+                            Some(error) => format!("ERROR {error}"),
+                            None => format!("HTTP {}", check.status.unwrap_or(0)),
+                        };
                         println!(
-                            "\n┌──────────────────────────────────────────────────────────────────────────────┐"
+                            "│    - {:<30} {:<36} │",
+                            truncate_with_ellipsis(&check.url, 30),
+                            truncate_with_ellipsis(&outcome, 36)
                         );
+                    }
+                    println!(
+                        "│  • Token Budget      : {:<53} │",
+                        "Pruned & bounded (no DOM token bloat)"
+                    );
+                    println!(
+                        "│  • Secret Sanitizer  : {:<53} │",
+                        "Zero plaintext tokens / API keys retained"
+                    );
+                    if exploration.causal_ran {
                         println!(
-                            "│  📊 TARGET AUDIT SCORECARD                                                   │"
+                            "│  • Causal Minimizer  : {:<53} │",
+                            format!(
+                                "Ran on reproduced failures; {} minimal steps",
+                                exploration.minimized_steps.len()
+                            )
                         );
+                    } else if *causal {
                         println!(
-                            "├──────────────────────────────────────────────────────────────────────────────┤"
+                            "│  • Causal Minimizer  : {:<53} │",
+                            "Not run (no reproduced failure)"
                         );
-                        println!("│  • HTTP Status Code  : {:<53} │", format!("{status}"));
-                        println!(
-                            "│  • Semantic Tree     : {:<53} │",
-                            format!("{} interactive elements extracted", elements.len())
-                        );
-                        println!(
-                            "│  • Token Budget      : {:<53} │",
-                            "Pruned & bounded (no DOM token bloat)"
-                        );
-                        println!(
-                            "│  • Secret Sanitizer  : {:<53} │",
-                            "Zero plaintext tokens / API keys retained"
-                        );
-                        if status.is_server_error() || status.is_client_error() {
+                    }
+                    match exploration.outcome() {
+                        ExplorationOutcome::Passed => {
+                            println!("│  • Health Outcome    : {:<52} │", "✅ VERIFIED CLEAN");
+                            println!(
+                                "│  • Evidence          : {:<53} │",
+                                format!(
+                                    "{} route checks executed, zero blocker defects",
+                                    exploration.checks.len()
+                                )
+                            );
+                            println!(
+                                "└──────────────────────────────────────────────────────────────────────────────┘"
+                            );
+                        }
+                        ExplorationOutcome::Incomplete => {
+                            println!(
+                                "│  • Health Outcome    : {:<52} │",
+                                "⚠️ UNVERIFIED / INCOMPLETE"
+                            );
+                            println!(
+                                "│  • Evidence          : {:<53} │",
+                                format!(
+                                    "Exploration truncated after {} checks",
+                                    exploration.checks.len()
+                                )
+                            );
+                            println!(
+                                "└──────────────────────────────────────────────────────────────────────────────┘"
+                            );
+                            std::process::exit(2);
+                        }
+                        ExplorationOutcome::Failed => {
                             println!(
                                 "│  • Health Outcome    : {:<52} │",
                                 "🚨 BLOCKER DEFECT DETECTED"
@@ -120,46 +207,53 @@ async fn main() -> Result<()> {
                             println!(
                                 "└──────────────────────────────────────────────────────────────────────────────┘"
                             );
-
-                            let finding = finder.create_finding(
-                                &format!("HTTP {status} Endpoint Error"),
-                                url,
-                                &format!("Server responded with status code {status}"),
-                                vec![openreview::e2e::E2eAction::Navigate { url: url.clone() }],
-                                0,
-                                None,
-                                None,
-                                &html,
-                            );
-                            println!("\n{}", finding.to_markdown());
-                        } else {
-                            println!(
-                                "│  • Health Outcome    : {:<52} │",
-                                "✅ VERIFIED CLEAN (Zero blocker defects)"
-                            );
-                            println!(
-                                "└──────────────────────────────────────────────────────────────────────────────┘"
-                            );
+                            for failure in &exploration.failures {
+                                let signature = match &failure.error {
+                                    Some(error) => format!("Network error: {error}"),
+                                    None => format!(
+                                        "Server responded with status code {}",
+                                        failure.status.unwrap_or(0)
+                                    ),
+                                };
+                                let steps = if exploration.causal_ran
+                                    && exploration
+                                        .minimized_steps
+                                        .iter()
+                                        .any(|step| matches!(step, openreview::e2e::E2eAction::Navigate { url: step_url } if step_url == &failure.url))
+                                {
+                                    exploration.minimized_steps.clone()
+                                } else {
+                                    vec![
+                                        openreview::e2e::E2eAction::Navigate {
+                                            url: url.clone(),
+                                        },
+                                        openreview::e2e::E2eAction::Navigate {
+                                            url: failure.url.clone(),
+                                        },
+                                    ]
+                                };
+                                let failing_index = steps.len().saturating_sub(1);
+                                let finding = finder.create_finding(
+                                    &format!(
+                                        "Broken route {} ({})",
+                                        failure.url,
+                                        failure.status.map_or_else(
+                                            || "network error".to_string(),
+                                            |status| status.to_string()
+                                        )
+                                    ),
+                                    &failure.url,
+                                    &signature,
+                                    steps,
+                                    failing_index,
+                                    None,
+                                    None,
+                                    &exploration.first_failure_html,
+                                );
+                                println!("\n{}", finding.to_markdown());
+                            }
+                            std::process::exit(1);
                         }
-                    }
-                    Err(e) => {
-                        println!(
-                            "\n┌──────────────────────────────────────────────────────────────────────────────┐"
-                        );
-                        println!(
-                            "│  ❌ TARGET CONNECTION FAILURE                                                │"
-                        );
-                        println!(
-                            "├──────────────────────────────────────────────────────────────────────────────┤"
-                        );
-                        let err_msg = e.to_string();
-                        let disp_err = truncate_with_ellipsis(&err_msg, 66);
-                        let disp_url = truncate_with_ellipsis(url, 66);
-                        println!("│  Target: {:<67} │", disp_url);
-                        println!("│  Error : {:<67} │", disp_err);
-                        println!(
-                            "└──────────────────────────────────────────────────────────────────────────────┘"
-                        );
                     }
                 }
             }
