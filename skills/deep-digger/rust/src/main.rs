@@ -161,18 +161,21 @@ fn run() -> Result<(), String> {
     let scratch = private_scratch_dir()?;
     let candidate = scratch.join("candidate.txt");
     let oracle = |chunks: &[String]| {
-        let mut output = match fs::File::create(&candidate) {
-            Ok(file) => file,
-            Err(_) => return Verdict::Unresolved,
-        };
-        for chunk in chunks {
-            if output.write_all(chunk.as_bytes()).is_err() {
-                return Verdict::Unresolved;
-            }
-        }
-        drop(output);
         let outcomes: Vec<_> = (0..config.repeats)
-            .map(|_| verdict(&config.command, &candidate, config.timeout))
+            .map(|_| {
+                // Rewrite before each repeat: an oracle may modify its input file in place.
+                let mut output = match fs::File::create(&candidate) {
+                    Ok(file) => file,
+                    Err(_) => return Verdict::Unresolved,
+                };
+                for chunk in chunks {
+                    if output.write_all(chunk.as_bytes()).is_err() {
+                        return Verdict::Unresolved;
+                    }
+                }
+                drop(output);
+                verdict(&config.command, &candidate, config.timeout)
+            })
             .collect();
         if outcomes.iter().all(|x| *x == outcomes[0]) {
             outcomes[0]

@@ -1,5 +1,6 @@
 """Deterministic tool tests, independent of unrun agent behavior evaluations."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -131,6 +132,29 @@ class CliTests(unittest.TestCase):
         self.assertTrue(json.loads(out)["one_minimal_verified"])
         self.assertEqual("BUG\nTRIGGER\n", dest.read_text(encoding="utf-8"))
         self.assertIn("noise", source.read_text(encoding="utf-8"))
+
+    def test_minimize_restores_candidate_before_each_repeat(self):
+        source = self.root / "mutating.txt"
+        source.write_text("BUG\n", encoding="utf-8")
+        dest = self.root / "mutating_out.txt"
+        seen = self.root / "seen.log"
+        # Harmless oracle: records the input digest, then overwrites its input file.
+        oracle = (
+            "import hashlib,pathlib,sys;"
+            "p=pathlib.Path(sys.argv[1]);data=p.read_bytes();"
+            f"open({str(seen)!r},'a').write(hashlib.sha256(data).hexdigest()+'\\n');"
+            "p.write_bytes(b'changed\\n');"
+            "sys.exit(1 if b'BUG' in data else 0)"
+        )
+        rc, out = invoke("minimize", "--input", str(source), "--output", str(dest),
+                         "--repeats", "3", "--allow-exec", "--", sys.executable, "-c", oracle, "{input}")
+        self.assertEqual(0, rc)
+        self.assertTrue(json.loads(out)["one_minimal_verified"])
+        self.assertEqual("BUG\n", dest.read_text(encoding="utf-8"))
+        digests = seen.read_text(encoding="utf-8").splitlines()
+        bug_digest = hashlib.sha256(b"BUG\n").hexdigest()
+        self.assertEqual([bug_digest] * 3, digests[:3])
+        self.assertNotIn(hashlib.sha256(b"changed\n").hexdigest(), digests)
 
     def test_minimize_recognizes_final_line_without_newline(self):
         source = self.root / "without_newline.txt"

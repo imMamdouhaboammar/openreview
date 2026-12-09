@@ -1036,10 +1036,14 @@ def cmd_minimize(args) -> None:
         candidate_path = Path(temporary) / "candidate.txt"
 
         def oracle(candidate: list[str]) -> str:
-            with candidate_path.open("w", encoding="utf-8", newline="") as stream:
-                stream.write("".join(candidate))
+            candidate_text = "".join(candidate)
             invocation = [item.replace("{input}", str(candidate_path)) for item in argv]
-            outcomes = [run_command(invocation, args.timeout)["verdict"] for _ in range(args.repeats)]
+            outcomes = []
+            for _ in range(args.repeats):
+                # Rewrite before each repeat: an oracle may modify its input file in place.
+                with candidate_path.open("w", encoding="utf-8", newline="") as stream:
+                    stream.write(candidate_text)
+                outcomes.append(run_command(invocation, args.timeout)["verdict"])
             return outcomes[0] if len(set(outcomes)) == 1 else "UNRESOLVED"
 
         minimized, complete = ddmin(chunks, oracle, args.max_tests)
