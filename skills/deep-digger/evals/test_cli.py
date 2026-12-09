@@ -1,11 +1,13 @@
 """Deterministic tool tests, independent of unrun agent behavior evaluations."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
 import os
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -105,6 +107,31 @@ class CliTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     run_command([sys.executable, "-c", "pass"], value)
+
+    def test_large_simultaneous_output_is_hashed_with_bounded_memory(self):
+        child = (
+            "import sys\n"
+            "for _ in range(128):\n"
+            "    sys.stdout.buffer.write(b'o' * 65536); sys.stdout.buffer.flush()\n"
+            "    sys.stderr.buffer.write(b'e' * 65536); sys.stderr.buffer.flush()\n"
+        )
+        tracemalloc.start()
+        try:
+            result = run_command([sys.executable, "-c", child], 60)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual("PASS", result["verdict"])
+        self.assertEqual(hashlib.sha256(b"o" * (128 * 65536)).hexdigest(), result["stdout_sha256"])
+        self.assertEqual(hashlib.sha256(b"e" * (128 * 65536)).hexdigest(), result["stderr_sha256"])
+        # 16 MiB of combined output must not be buffered: peak stays far below it.
+        self.assertLess(peak, 4 * 1024 * 1024)
+
+    def test_timeout_with_streaming_output_is_unresolved(self):
+        child = "import sys, time; sys.stdout.write('x' * 100000); sys.stdout.flush(); time.sleep(30)"
+        result = run_command([sys.executable, "-c", child], 0.5)
+        self.assertEqual("UNRESOLVED", result["verdict"])
+        self.assertNotIn("stdout_sha256", result)
 
     def test_init_refuses_overwrite(self):
         self.assertNotEqual(0, invoke("init", str(self.case), "--title", "new", "--symptom", "new")[0])

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Callable, Sequence
 from uuid import uuid4
 
@@ -173,16 +174,37 @@ def normalize_command(argv: list[str]) -> list[str]:
     return args
 
 
+def _hash_stream(stream, digest) -> None:
+    # Incremental hashing keeps oracle memory bounded regardless of output size.
+    for chunk in iter(lambda: stream.read(64 * 1024), b""):
+        digest.update(chunk)
+
+
 def run_command(argv: list[str], timeout: float) -> dict:
     validate_timeout(timeout)
     try:
-        result = subprocess.run(argv, shell=False, timeout=timeout,
-                                capture_output=True, check=False)
+        with subprocess.Popen(argv, shell=False, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            digests = {"stdout": hashlib.sha256(), "stderr": hashlib.sha256()}
+            # Drain both streams concurrently so a chatty child cannot deadlock on a full pipe.
+            threads = [threading.Thread(target=_hash_stream, args=(stream, digests[name]))
+                       for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))]
+            for thread in threads:
+                thread.start()
+            try:
+                returncode = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                for thread in threads:
+                    thread.join()
         # Capture hashes, never raw output (which may contain secrets).
-        return {"verdict": VERDICTS.get(result.returncode, "UNRESOLVED"),
-                "exit_code": result.returncode,
-                "stdout_sha256": fingerprint(result.stdout),
-                "stderr_sha256": fingerprint(result.stderr)}
+        return {"verdict": VERDICTS.get(returncode, "UNRESOLVED"),
+                "exit_code": returncode,
+                "stdout_sha256": digests["stdout"].hexdigest(),
+                "stderr_sha256": digests["stderr"].hexdigest()}
     except (OSError, subprocess.TimeoutExpired) as err:
         return {"verdict": "UNRESOLVED", "error_type": type(err).__name__}
 
