@@ -1,7 +1,4 @@
 use clap::Parser;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use sha2::digest::KeyInit;
 use std::sync::Arc;
 use tracing::{Level, info, warn};
 use tracing_subscriber::FmtSubscriber;
@@ -491,7 +488,16 @@ async fn main() -> Result<()> {
         }
         Commands::GithubAppUrl { .. } => unreachable!("handled before reading credentials"),
         Commands::E2e { .. } => unreachable!("handled before reading credentials"),
-        Commands::TestWebhook { url, pr, repo } => {
+        Commands::TestWebhook {
+            url,
+            pr,
+            repo,
+            installation_id,
+        } => {
+            let installation_id = openreview::github::resolve_test_installation_id(
+                installation_id,
+                config.github_app_installation_id,
+            )?;
             info!("Sending test signed webhook to {url}");
             let secret = if config.github_app_webhook_secret.is_empty() {
                 "test-secret-123"
@@ -499,57 +505,15 @@ async fn main() -> Result<()> {
                 &config.github_app_webhook_secret
             };
 
-            let payload = serde_json::json!({
-                "action": "created",
-                "issue": {
-                    "id": 1,
-                    "number": pr,
-                    "title": "Test PR",
-                    "pull_request": {
-                        "url": format!("https://api.github.com/repos/{repo}/pulls/{pr}"),
-                        "html_url": format!("https://github.com/{repo}/pull/{pr}")
-                    }
-                },
-                "comment": {
-                    "id": 1001,
-                    "body": format!("@{} please review this PR", config.bot_username),
-                    "user": {
-                        "id": 42,
-                        "login": "developer"
-                    },
-                    "html_url": format!("https://github.com/{repo}/pull/{pr}#issuecomment-1001")
-                },
-                "repository": {
-                    "id": 999,
-                    "name": "repo",
-                    "full_name": repo,
-                    "owner": {
-                        "id": 1,
-                        "login": "example"
-                    }
-                }
-            });
-
-            let body_bytes = serde_json::to_vec(&payload).unwrap();
-            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-            mac.update(&body_bytes);
-            let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("X-GitHub-Event", "issue_comment")
-                .header("X-Hub-Signature-256", signature)
-                .body(body_bytes)
-                .send()
-                .await
-                .map_err(|e| {
-                    openreview::error::AppError::Internal(format!("Request failed: {e}"))
-                })?;
-
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let (status, text) = openreview::github::send_test_webhook(
+                &url,
+                secret,
+                &config.bot_username,
+                &repo,
+                pr,
+                installation_id,
+            )
+            .await?;
             println!("Response ({}): {}", status, text);
         }
     }

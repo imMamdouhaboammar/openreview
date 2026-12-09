@@ -629,6 +629,75 @@ async fn test_webhook_signature_and_deduplication() {
     assert_eq!(json_res["reason"], "duplicate_delivery");
 }
 
+/// Serve the real router on a loopback port so the `test-webhook` sender
+/// can be exercised over actual HTTP, the way the CLI drives it.
+async fn serve_test_router(config: Config) -> String {
+    let llm: Arc<dyn LlmProvider> = Arc::new(MockLlm::new(vec![]));
+    let sandbox_driver: Arc<dyn SandboxDriver> = Arc::new(LocalSandboxDriver);
+    let coordinator = Arc::new(WorkflowCoordinator::new(
+        config.clone(),
+        llm,
+        sandbox_driver,
+    ));
+    let state = AppState {
+        config,
+        coordinator,
+        metrics: Arc::new(Metrics::new()),
+        jobs: Arc::new(JobManager::default()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, create_router(state)).await.unwrap();
+    });
+    format!("http://{addr}/api/webhooks/github")
+}
+
+#[tokio::test]
+async fn test_webhook_command_delivery_is_accepted_by_receiver() {
+    let config = create_test_config();
+    let secret = config.github_app_webhook_secret.clone();
+    let url = serve_test_router(config).await;
+
+    // Installation 8888 is the approved fixture installation in the test config.
+    let (status, _body) =
+        openreview::github::send_test_webhook(&url, &secret, "openreview", "test/repo", 55, 8888)
+            .await
+            .expect("a contract-valid synthetic delivery must be accepted");
+    assert_eq!(status, StatusCode::ACCEPTED.as_u16());
+}
+
+#[tokio::test]
+async fn test_webhook_command_reports_receiver_rejections() {
+    let config = create_test_config();
+    let secret = config.github_app_webhook_secret.clone();
+    let url = serve_test_router(config).await;
+
+    // Unapproved installation: the receiver answers 200 "ignored", which the
+    // command must surface as failure rather than a completed smoke test.
+    let unapproved =
+        openreview::github::send_test_webhook(&url, &secret, "openreview", "test/repo", 55, 9999)
+            .await;
+    assert!(
+        unapproved
+            .unwrap_err()
+            .to_string()
+            .contains("installation_not_approved")
+    );
+
+    // Wrong signing secret: the receiver answers 401, also a failure.
+    let bad_secret = openreview::github::send_test_webhook(
+        &url,
+        "wrong-secret",
+        "openreview",
+        "test/repo",
+        55,
+        8888,
+    )
+    .await;
+    assert!(bad_secret.is_err());
+}
+
 #[tokio::test]
 async fn test_agent_react_loop_review_mode_blocks_write_file() {
     let temp = tempfile::tempdir().unwrap();

@@ -82,6 +82,11 @@ pub enum Commands {
         /// Repository to simulate
         #[arg(long, default_value = "example/repo")]
         repo: String,
+
+        /// GitHub App installation ID to target; must be in the receiver's
+        /// ALLOWED_INSTALLATION_IDS (falls back to GITHUB_APP_INSTALLATION_ID)
+        #[arg(long)]
+        installation_id: Option<u64>,
     },
 
     /// End-to-End autonomous error finding, replay verification, and cache management
@@ -156,6 +161,28 @@ mod tests {
             args.command,
             Commands::E2e {
                 subcommand: E2eSubcommands::FindErrors { depth: 5, .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn test_webhook_parses_optional_installation_id() {
+        let args = Cli::try_parse_from(["openreview", "test-webhook", "--installation-id", "8888"])
+            .unwrap();
+        assert!(matches!(
+            args.command,
+            Commands::TestWebhook {
+                installation_id: Some(8888),
+                ..
+            }
+        ));
+
+        let args = Cli::try_parse_from(["openreview", "test-webhook"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Commands::TestWebhook {
+                installation_id: None,
+                ..
             }
         ));
     }
