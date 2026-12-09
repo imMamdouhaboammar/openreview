@@ -2,7 +2,7 @@
 /** @license MIT · OpenReview */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { constants, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,6 +11,20 @@ const __dirname = dirname(__filename);
 const rootDir = join(__dirname, '..');
 
 const VERSION = '0.1.0';
+
+// Exit status for a launched child: its own code, 128+signo when a signal
+// killed it (a null code must never become success), or 1 if it never ran.
+function childExitStatus(child) {
+  return new Promise((resolve) => {
+    child.on('error', (err) => {
+      console.error(`[OpenReview] Error: Failed to run '${child.spawnfile}': ${err.message}`);
+      resolve(1);
+    });
+    child.on('close', (code, signal) => {
+      resolve(signal ? 128 + (constants.signals[signal] ?? 1) : (code ?? 1));
+    });
+  });
+}
 
 function findBinary() {
   const candidates = [
@@ -163,7 +177,7 @@ if (args[0] === 'skills') {
     console.log('[OpenReview] Installing skills via skills.sh...');
     const runner = typeof process.versions.bun !== 'undefined' ? 'bunx' : 'npx';
     const child = spawn(runner, ['skills', 'add', 'imMamdouhaboammar/openreview'], { stdio: 'inherit' });
-    child.on('close', (code) => process.exit(code ?? 0));
+    process.exit(await childExitStatus(child));
   } else {
     console.log(`\nOpenReview Bundled Skills:`);
     console.log(`  - openreview-orchestrator: Master intent router (REVIEW, FIX, INVESTIGATE, VERIFY_CONFIG)`);
@@ -182,7 +196,7 @@ if (nativeBin) {
     stdio: 'inherit',
     env: process.env,
   });
-  child.on('close', (code) => process.exit(code ?? 0));
+  process.exit(await childExitStatus(child));
 } else {
   // Try running via cargo if source is available
   if (existsSync(join(rootDir, 'Cargo.toml'))) {
@@ -192,7 +206,7 @@ if (nativeBin) {
       stdio: 'inherit',
       env: process.env,
     });
-    child.on('close', (code) => process.exit(code ?? 0));
+    process.exit(await childExitStatus(child));
   } else {
     console.error(`[OpenReview] Error: Native binary not compiled and Cargo manifest not present.`);
     console.error(`To compile the native Rust microservice, run:`);
