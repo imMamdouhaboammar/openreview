@@ -162,10 +162,10 @@ impl ProjectVerifier {
 
         if dir.join("Cargo.toml").exists() {
             commands.push(("Cargo Test".to_string(), "cargo test".to_string()));
-        } else if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
-            commands.push(("Bun Test".to_string(), "bun test".to_string()));
-        } else if dir.join("package.json").exists() {
-            commands.push(("NPM Test".to_string(), "npm test".to_string()));
+        } else if let Some(manager) = crate::sandbox::detect_js_package_manager(dir) {
+            // Shared with install detection, so pnpm/Yarn/Bun projects are
+            // tested by the manager that installed them, not always npm.
+            commands.push(manager.test_command());
         } else if dir.join("go.mod").exists() {
             commands.push(("Go Test".to_string(), "go test ./...".to_string()));
         } else if dir.join("pytest.ini").exists() || dir.join("pyproject.toml").exists() {
@@ -255,6 +255,8 @@ mod tests {
         root: tempfile::TempDir,
         called: AtomicBool,
         output: String,
+        expected_command: &'static str,
+        exit_code: i32,
     }
 
     #[async_trait]
@@ -272,10 +274,10 @@ mod tests {
         }
 
         async fn run_verification(&self, command: &str) -> Result<CommandOutput> {
-            assert_eq!(command, "cargo test");
+            assert_eq!(command, self.expected_command);
             self.called.store(true, Ordering::SeqCst);
             Ok(CommandOutput {
-                exit_code: 0,
+                exit_code: self.exit_code,
                 stdout: self.output.clone(),
                 stderr: String::new(),
             })
@@ -310,6 +312,8 @@ mod tests {
             root,
             called: AtomicBool::new(false),
             output: "running 1 test\ntest result: ok. 1 passed; 0 failed".into(),
+            expected_command: "cargo test",
+            exit_code: 0,
         };
         let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
         assert!(sandbox.called.load(Ordering::SeqCst));
@@ -324,11 +328,34 @@ mod tests {
             root,
             called: AtomicBool::new(false),
             output: "running 0 tests\ntest result: ok. 0 passed; 0 failed".into(),
+            expected_command: "cargo test",
+            exit_code: 0,
         };
         let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
         assert!(sandbox.called.load(Ordering::SeqCst));
         assert!(!report.all_passed);
         assert_ne!(report.outcome, VerificationOutcome::Passed);
+    }
+
+    #[tokio::test]
+    async fn missing_pnpm_runner_is_reported_as_unavailable() {
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        std::fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+        let sandbox = VerificationDispatchSandbox {
+            root,
+            called: AtomicBool::new(false),
+            output: "pnpm: command not found".into(),
+            expected_command: "pnpm test",
+            exit_code: 127,
+        };
+        let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
+        assert!(sandbox.called.load(Ordering::SeqCst));
+        assert_eq!(report.outcome, VerificationOutcome::Unavailable);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].name, "Pnpm Test");
+        assert_eq!(report.checks[0].command, "pnpm test");
+        assert_eq!(report.checks[0].exit_code, 127);
     }
 
     #[test]
@@ -361,6 +388,32 @@ mod tests {
                 "false positive evidence for {runner}"
             );
         }
+    }
+
+    #[test]
+    fn test_detect_js_package_manager_test_commands() {
+        // (lockfile, expected check name, expected command)
+        let cases = [
+            ("pnpm-lock.yaml", "Pnpm Test", "pnpm test"),
+            ("yarn.lock", "Yarn Test", "yarn test"),
+            ("package-lock.json", "NPM Test", "npm test"),
+            ("bun.lock", "Bun Test", "bun test"),
+        ];
+        for (lockfile, name, command) in cases {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+            std::fs::write(dir.path().join(lockfile), "").unwrap();
+            let commands = ProjectVerifier::detect_test_commands(dir.path());
+            assert_eq!(commands, vec![(name.to_string(), command.to_string())]);
+        }
+        // package.json without any lockfile defaults to npm.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        let commands = ProjectVerifier::detect_test_commands(dir.path());
+        assert_eq!(
+            commands,
+            vec![("NPM Test".to_string(), "npm test".to_string())]
+        );
     }
 
     #[test]
