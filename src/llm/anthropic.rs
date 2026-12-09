@@ -1,6 +1,18 @@
 use crate::error::{AppError, Result};
 use crate::llm::traits::LlmProvider;
-use crate::llm::types::{ChatMessage, LlmResponse, MessageRole, ToolCall, ToolDefinition};
+use crate::llm::types::{
+    ChatMessage, CompletionStatus, LlmResponse, MessageRole, ToolCall, ToolDefinition,
+};
+
+/// Map an Anthropic `stop_reason` onto the shared completion outcome.
+fn completion_status(stop_reason: Option<&str>) -> CompletionStatus {
+    match stop_reason {
+        Some("max_tokens") | Some("refusal") | Some("pause_turn") => {
+            CompletionStatus::Incomplete(stop_reason.unwrap_or_default().to_string())
+        }
+        _ => CompletionStatus::Complete,
+    }
+}
 use async_trait::async_trait;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
@@ -203,10 +215,35 @@ impl LlmProvider for AnthropicProvider {
             tool_calls,
             input_tokens,
             output_tokens,
+            completion: completion_status(json_resp["stop_reason"].as_str()),
         })
     }
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_tokens_refusal_and_pause_are_incomplete() {
+        for reason in ["max_tokens", "refusal", "pause_turn"] {
+            assert_eq!(
+                completion_status(Some(reason)),
+                CompletionStatus::Incomplete(reason.into())
+            );
+        }
+        assert_eq!(
+            completion_status(Some("end_turn")),
+            CompletionStatus::Complete
+        );
+        assert_eq!(
+            completion_status(Some("tool_use")),
+            CompletionStatus::Complete
+        );
+        assert_eq!(completion_status(None), CompletionStatus::Complete);
     }
 }

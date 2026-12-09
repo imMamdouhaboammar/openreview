@@ -195,6 +195,14 @@ impl<'a> AgentRunner<'a> {
                     "Bounded Review final response received"
                 );
             }
+            // A provider-declared incomplete completion is not a concluded
+            // turn, even when it carries nonempty partial text or tool calls.
+            if let Some(reason) = response.completion.incomplete_reason() {
+                return Err(AppError::Llm(format!(
+                    "AI provider returned an incomplete response ({reason}); \
+                     partial output was not treated as a completed turn"
+                )));
+            }
             // A provider refusal, truncated completion, or malformed empty result
             // is not a successful Review or Fix, even when HTTP returned 200.
             if response.tool_calls.is_empty()

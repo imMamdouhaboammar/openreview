@@ -1,6 +1,16 @@
 use crate::error::{AppError, Result};
 use crate::llm::traits::LlmProvider;
-use crate::llm::types::{ChatMessage, LlmResponse, MessageRole, ToolCall, ToolDefinition};
+use crate::llm::types::{
+    ChatMessage, CompletionStatus, LlmResponse, MessageRole, ToolCall, ToolDefinition,
+};
+
+/// Map a Gemini candidate `finishReason` onto the shared completion outcome.
+fn completion_status(finish_reason: Option<&str>) -> CompletionStatus {
+    match finish_reason {
+        Some("STOP") | Some("FINISH_REASON_UNSPECIFIED") | None => CompletionStatus::Complete,
+        Some(other) => CompletionStatus::Incomplete(other.to_string()),
+    }
+}
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
@@ -235,10 +245,28 @@ impl LlmProvider for GeminiProvider {
             tool_calls,
             input_tokens,
             output_tokens,
+            completion: completion_status(candidate["finishReason"].as_str()),
         })
     }
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_stop_finish_reasons_are_incomplete() {
+        for reason in ["MAX_TOKENS", "SAFETY", "RECITATION"] {
+            assert_eq!(
+                completion_status(Some(reason)),
+                CompletionStatus::Incomplete(reason.into())
+            );
+        }
+        assert_eq!(completion_status(Some("STOP")), CompletionStatus::Complete);
+        assert_eq!(completion_status(None), CompletionStatus::Complete);
     }
 }

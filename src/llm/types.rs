@@ -77,10 +77,33 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
 }
 
+/// Provider-declared outcome of a completion. Adapters must map their
+/// finish/stop reason onto this so truncated output is never mistaken
+/// for a finished turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompletionStatus {
+    #[default]
+    Complete,
+    /// The provider stopped before finishing; the payload is the raw
+    /// provider reason (e.g. "length", "max_tokens", "MAX_TOKENS").
+    Incomplete(String),
+}
+
+impl CompletionStatus {
+    pub fn incomplete_reason(&self) -> Option<&str> {
+        match self {
+            CompletionStatus::Complete => None,
+            CompletionStatus::Incomplete(reason) => Some(reason),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: usize,
     pub output_tokens: usize,
+    #[serde(default)]
+    pub completion: CompletionStatus,
 }

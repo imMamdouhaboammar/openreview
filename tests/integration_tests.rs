@@ -13,7 +13,9 @@ use openreview::github::auth::TokenManager;
 use openreview::github::client::is_permission_authorized_for_fix;
 use openreview::jobs::JobManager;
 use openreview::llm::traits::LlmProvider;
-use openreview::llm::types::{ChatMessage, LlmResponse, ToolCall, ToolDefinition};
+use openreview::llm::types::{
+    ChatMessage, CompletionStatus, LlmResponse, ToolCall, ToolDefinition,
+};
 use openreview::sandbox::traits::SandboxInstance;
 use openreview::sandbox::{LocalSandbox, LocalSandboxDriver, SandboxDriver};
 use openreview::server::{AppState, Metrics, create_router};
@@ -184,6 +186,7 @@ impl LlmProvider for MockLlm {
                 tool_calls: vec![],
                 input_tokens: 150,
                 output_tokens: 40,
+                completion: Default::default(),
             })
         }
     }
@@ -225,6 +228,7 @@ async fn agent_e2e_tool_never_forwards_raw_form_values_to_provider() {
                     }],
                     input_tokens: 1,
                     output_tokens: 1,
+                    completion: Default::default(),
                 })
             } else {
                 self.observations.lock().unwrap().extend(
@@ -238,6 +242,7 @@ async fn agent_e2e_tool_never_forwards_raw_form_values_to_provider() {
                     tool_calls: vec![],
                     input_tokens: 1,
                     output_tokens: 1,
+                    completion: Default::default(),
                 })
             }
         }
@@ -653,6 +658,7 @@ async fn test_agent_react_loop_review_mode_blocks_write_file() {
         }],
         input_tokens: 100,
         output_tokens: 50,
+        completion: Default::default(),
     };
 
     let reply_call = LlmResponse {
@@ -660,6 +666,7 @@ async fn test_agent_react_loop_review_mode_blocks_write_file() {
         tool_calls: vec![],
         input_tokens: 100,
         output_tokens: 20,
+        completion: Default::default(),
     };
 
     let mock_llm = MockLlm::new(vec![write_call, reply_call]);
@@ -708,6 +715,7 @@ async fn test_review_mode_rejects_shell_file_and_git_mutation_attempts() {
             }],
             input_tokens: 1,
             output_tokens: 1,
+            completion: Default::default(),
         })
         .collect::<Vec<_>>();
     responses.push(LlmResponse {
@@ -715,6 +723,7 @@ async fn test_review_mode_rejects_shell_file_and_git_mutation_attempts() {
         tool_calls: vec![],
         input_tokens: 1,
         output_tokens: 1,
+        completion: Default::default(),
     });
     let mock_llm = MockLlm::new(responses);
     let runner = AgentRunner::new(
@@ -755,6 +764,7 @@ async fn test_agent_react_loop_fix_mode_with_tools() {
         }],
         input_tokens: 200,
         output_tokens: 50,
+        completion: Default::default(),
     };
 
     let step2_resp = LlmResponse {
@@ -769,6 +779,7 @@ async fn test_agent_react_loop_fix_mode_with_tools() {
         }],
         input_tokens: 250,
         output_tokens: 30,
+        completion: Default::default(),
     };
 
     let step3_resp = LlmResponse {
@@ -776,6 +787,7 @@ async fn test_agent_react_loop_fix_mode_with_tools() {
         tool_calls: vec![],
         input_tokens: 100,
         output_tokens: 10,
+        completion: Default::default(),
     };
 
     let mock_llm = MockLlm::new(vec![step1_resp, step2_resp, step3_resp]);
@@ -816,6 +828,7 @@ async fn empty_model_response_must_not_complete_an_authorized_fix() {
         tool_calls: vec![],
         input_tokens: 10,
         output_tokens: 0,
+        completion: Default::default(),
     }]);
     let runner = AgentRunner::new(
         &sandbox,
@@ -853,6 +866,7 @@ async fn test_agent_step_limit_exceeded() {
             }],
             input_tokens: 50,
             output_tokens: 20,
+            completion: Default::default(),
         });
     }
 
@@ -909,6 +923,7 @@ async fn review_uses_final_step_for_evidence_qualified_report() {
                     tool_calls: vec![],
                     input_tokens: 10,
                     output_tokens: 20,
+                    completion: Default::default(),
                 })
             } else {
                 assert!(!tools.is_empty());
@@ -922,6 +937,7 @@ async fn review_uses_final_step_for_evidence_qualified_report() {
                     }],
                     input_tokens: 5,
                     output_tokens: 5,
+                    completion: Default::default(),
                 })
             }
         }
@@ -985,6 +1001,7 @@ async fn review_stops_after_a_successfully_published_reply() {
                 }],
                 input_tokens: 10,
                 output_tokens: 12,
+                completion: Default::default(),
             })
         }
 
@@ -1030,12 +1047,14 @@ async fn empty_reply_tool_does_not_count_as_a_delivered_review() {
             }],
             input_tokens: 1,
             output_tokens: 1,
+            completion: Default::default(),
         },
         LlmResponse {
             content: Some("No verified findings in the inspected diff.".into()),
             tool_calls: vec![],
             input_tokens: 2,
             output_tokens: 2,
+            completion: Default::default(),
         },
     ]);
     let runner = AgentRunner::new(
@@ -1292,6 +1311,7 @@ async fn review_e2e_probe_rejects_unapproved_destination_before_network_access()
                     }],
                     input_tokens: 1,
                     output_tokens: 1,
+                    completion: Default::default(),
                 });
             }
             let result = messages
@@ -1304,6 +1324,7 @@ async fn review_e2e_probe_rejects_unapproved_destination_before_network_access()
                 tool_calls: vec![],
                 input_tokens: 1,
                 output_tokens: 1,
+                completion: Default::default(),
             })
         }
 
@@ -1516,4 +1537,74 @@ fn invalid_review_admission_configuration_fails_before_startup() {
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains(key));
     }
+}
+
+#[tokio::test]
+async fn test_incomplete_response_with_partial_text_is_not_a_completed_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = LocalSandbox::new(temp, "owner/repo".to_string(), String::new());
+    // Provider fixture: nonempty partial review text cut off by a length limit.
+    let mock_llm = MockLlm::new(vec![LlmResponse {
+        content: Some("Review: the first half of the analysis looks".into()),
+        tool_calls: vec![],
+        input_tokens: 10,
+        output_tokens: 4096,
+        completion: CompletionStatus::Incomplete("length".into()),
+    }]);
+    let runner = AgentRunner::new(
+        &sandbox,
+        None,
+        &mock_llm,
+        "owner/repo",
+        1,
+        WorkflowMode::Review,
+        true,
+        &[],
+        None,
+    );
+    let err = runner
+        .run(vec![])
+        .await
+        .expect_err("partial output must not be reported as a completed review");
+    assert!(
+        err.to_string().contains("incomplete") && err.to_string().contains("length"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_incomplete_response_with_tool_calls_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = LocalSandbox::new(temp, "owner/repo".to_string(), String::new());
+    let mock_llm = MockLlm::new(vec![LlmResponse {
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "call_partial".into(),
+            name: "readFile".into(),
+            arguments: json!({"path": "src/main.rs"}),
+            thought_signature: None,
+        }],
+        input_tokens: 10,
+        output_tokens: 4096,
+        completion: CompletionStatus::Incomplete("max_tokens".into()),
+    }]);
+    let runner = AgentRunner::new(
+        &sandbox,
+        None,
+        &mock_llm,
+        "owner/repo",
+        1,
+        WorkflowMode::Review,
+        true,
+        &[],
+        None,
+    );
+    let err = runner
+        .run(vec![])
+        .await
+        .expect_err("tool calls from an incomplete completion must not execute");
+    assert!(
+        err.to_string().contains("incomplete"),
+        "unexpected error: {err}"
+    );
 }

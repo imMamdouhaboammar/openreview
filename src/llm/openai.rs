@@ -1,6 +1,18 @@
 use crate::error::{AppError, Result};
 use crate::llm::traits::LlmProvider;
-use crate::llm::types::{ChatMessage, LlmResponse, MessageRole, ToolCall, ToolDefinition};
+use crate::llm::types::{
+    ChatMessage, CompletionStatus, LlmResponse, MessageRole, ToolCall, ToolDefinition,
+};
+
+/// Map an OpenAI `finish_reason` onto the shared completion outcome.
+fn completion_status(finish_reason: Option<&str>) -> CompletionStatus {
+    match finish_reason {
+        Some("length") | Some("content_filter") => {
+            CompletionStatus::Incomplete(finish_reason.unwrap_or_default().to_string())
+        }
+        _ => CompletionStatus::Complete,
+    }
+}
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
@@ -238,6 +250,7 @@ impl LlmProvider for OpenAiProvider {
             tool_calls,
             input_tokens,
             output_tokens,
+            completion: completion_status(choice["finish_reason"].as_str()),
         })
     }
 
@@ -273,6 +286,24 @@ mod tests {
         assert!(session.to_str().unwrap().starts_with("ses_"));
         assert_eq!(second.headers().get("x-opencode-session"), Some(session));
         assert!(!first.url().as_str().contains("private-opencode-test-key"));
+    }
+
+    #[test]
+    fn length_and_content_filter_finishes_are_incomplete() {
+        assert_eq!(
+            completion_status(Some("length")),
+            CompletionStatus::Incomplete("length".into())
+        );
+        assert_eq!(
+            completion_status(Some("content_filter")),
+            CompletionStatus::Incomplete("content_filter".into())
+        );
+        assert_eq!(completion_status(Some("stop")), CompletionStatus::Complete);
+        assert_eq!(
+            completion_status(Some("tool_calls")),
+            CompletionStatus::Complete
+        );
+        assert_eq!(completion_status(None), CompletionStatus::Complete);
     }
 
     #[test]

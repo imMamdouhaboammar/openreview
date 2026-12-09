@@ -1,6 +1,25 @@
 use crate::error::{AppError, Result};
 use crate::llm::traits::LlmProvider;
-use crate::llm::types::{ChatMessage, LlmResponse, MessageRole, ToolCall, ToolDefinition};
+use crate::llm::types::{
+    ChatMessage, CompletionStatus, LlmResponse, MessageRole, ToolCall, ToolDefinition,
+};
+
+/// Map a Responses API `status`/`incomplete_details.reason` pair onto the
+/// shared completion outcome.
+fn completion_status(payload: &Value) -> CompletionStatus {
+    match payload["status"].as_str() {
+        Some("incomplete") => CompletionStatus::Incomplete(
+            payload["incomplete_details"]["reason"]
+                .as_str()
+                .unwrap_or("incomplete")
+                .to_string(),
+        ),
+        Some("failed") | Some("cancelled") => {
+            CompletionStatus::Incomplete(payload["status"].as_str().unwrap_or_default().to_string())
+        }
+        _ => CompletionStatus::Complete,
+    }
+}
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
@@ -161,10 +180,37 @@ impl LlmProvider for OpenAiResponsesProvider {
             tool_calls,
             input_tokens: payload["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize,
             output_tokens: payload["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize,
+            completion: completion_status(&payload),
         })
     }
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_status_keeps_provider_reason() {
+        let payload = json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" }
+        });
+        assert_eq!(
+            completion_status(&payload),
+            CompletionStatus::Incomplete("max_output_tokens".into())
+        );
+        assert_eq!(
+            completion_status(&json!({ "status": "failed" })),
+            CompletionStatus::Incomplete("failed".into())
+        );
+        assert_eq!(
+            completion_status(&json!({ "status": "completed" })),
+            CompletionStatus::Complete
+        );
+        assert_eq!(completion_status(&json!({})), CompletionStatus::Complete);
     }
 }
