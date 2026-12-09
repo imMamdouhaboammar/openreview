@@ -85,6 +85,8 @@ npm install -g openreview-ai
 
 The installation lifecycle hook automatically executes `npx skills add imMamdouhaboammar/openreview`, registering the orchestrator and investigation skills directly into your active agent environment (Claude Code, Gemini CLI, Antigravity, and Codex).
 
+> **Prerequisite:** the native engine ships as Rust source inside the package and is compiled by the install hook, so a Rust toolchain (`cargo`, installable from https://rustup.rs) must be on `PATH` before installing. Without it the installation fails with an explicit error instead of leaving a CLI that cannot run native commands. The first install can take a few minutes while the engine compiles.
+
 ### 2. Verify local installation
 
 ```bash

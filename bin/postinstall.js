@@ -69,37 +69,34 @@ function installAgentSkills() {
 }
 
 function compileNativeService() {
-  const cargoToml = existsSync(join(rootDir, 'Cargo.toml')) ? join(rootDir, 'Cargo.toml') : null;
-  if (!cargoToml) {
+  if (!existsSync(join(rootDir, 'Cargo.toml'))) {
     return;
   }
 
-  try {
-    const cargoCheck = spawnSync('cargo', ['--version'], { stdio: 'pipe' });
-    if (cargoCheck.status !== 0) {
-      return;
-    }
-
-    console.log('[OpenReview] Compiling native Rust service binary...');
-    const build = spawnSync('cargo', ['build', '--release'], {
-      cwd: rootDir,
-      stdio: 'inherit',
-      timeout: 120000,
-    });
-    if (build.status === 0) {
-      console.log('  [PASS] Native OpenReview binary compiled successfully.');
-    }
-  } catch (_) {
-    // Continue safely
+  const cargoCheck = spawnSync('cargo', ['--version'], { stdio: 'pipe' });
+  if (cargoCheck.status !== 0) {
+    console.error('[OpenReview] Error: the native engine is compiled from source at install time and requires a Rust toolchain, but `cargo` was not found on PATH.');
+    console.error('Install Rust from https://rustup.rs and then reinstall: npm install -g openreview-ai');
+    process.exit(1);
   }
+
+  console.log('[OpenReview] Compiling native Rust service binary (this can take a few minutes)...');
+  // No spawn timeout: a cold release build legitimately exceeds any fixed cap.
+  const build = spawnSync('cargo', ['build', '--release', '--locked'], {
+    cwd: rootDir,
+    stdio: 'inherit',
+  });
+  if (build.status !== 0) {
+    console.error('[OpenReview] Error: native engine compilation failed; see the cargo output above.');
+    console.error('Fix the toolchain issue and reinstall: npm install -g openreview-ai');
+    process.exit(1);
+  }
+  console.log('  [PASS] Native OpenReview binary compiled successfully.');
 }
 
-try {
-  console.log('[OpenReview] Running post-installation configuration...');
-  installAgentSkills();
-  compileNativeService();
-  console.log('[OpenReview] Postinstall configuration complete.\n');
-} catch (_) {
-  // Fail-safe: never prevent package installation from completing
-}
-process.exit(0);
+console.log('[OpenReview] Running post-installation configuration...');
+// Skill registration stays fail-safe inside installAgentSkills; native-engine
+// readiness is a hard prerequisite and fails the install loudly instead.
+installAgentSkills();
+compileNativeService();
+console.log('[OpenReview] Postinstall configuration complete.\n');

@@ -13,6 +13,9 @@
   },
   "files": [
     "dist",
+    "Cargo.toml",
+    "Cargo.lock",
+    "src",
     "README.md",
     "LICENSE"
   ],
