@@ -820,8 +820,16 @@ def cmd_report(args) -> None:
               "evidence_count": len(data["evidence"]),
               "evidence": data["evidence"], "experiments": data["experiments"]}
     if getattr(args, "html", None):
-        html_doc = generate_html_report(result)
         out_path = Path(args.html)
+        resolved = out_path.resolve()
+        # A report must never destroy its source ledger or evidence artifacts, even via aliases.
+        protected = {(Path(args.folder) / "case.json").resolve()}
+        protected.update(Path(ev["source"]).resolve() for ev in data["evidence"] if ev.get("source"))
+        if resolved in protected:
+            raise ValueError("report output must not overwrite the case ledger or an evidence source")
+        if resolved.exists():
+            raise ValueError("report output must not overwrite an existing file")
+        html_doc = generate_html_report(result)
         out_path.write_text(html_doc, encoding="utf-8")
         print(json.dumps({"html_report": str(out_path), "status": "generated"}))
         return

@@ -231,6 +231,30 @@ class CliTests(unittest.TestCase):
         self.assertIn("Broken total", content)
         self.assertIn("<svg", content)
 
+    def test_html_report_refuses_case_ledger_overwrite(self):
+        import hashlib
+        ledger = self.case / "case.json"
+        before = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        rc, _ = invoke("report", str(self.case), "--html", str(ledger))
+        self.assertNotEqual(0, rc)
+        self.assertEqual(before, hashlib.sha256(ledger.read_bytes()).hexdigest())
+        # A symlink alias to the ledger must be rejected through resolved paths.
+        alias = self.root / "alias.json"
+        alias.symlink_to(ledger)
+        rc, _ = invoke("report", str(self.case), "--html", str(alias))
+        self.assertNotEqual(0, rc)
+        self.assertEqual(before, hashlib.sha256(ledger.read_bytes()).hexdigest())
+
+    def test_html_report_refuses_evidence_source_overwrite(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "trace claim", "--test", "inspect trace")
+        hid = json.loads(out)["id"]
+        source = self.root / "trace.log"
+        source.write_text("original evidence", encoding="utf-8")
+        self.assertEqual(0, invoke("evidence", str(self.case), "--hypothesis", hid, "--effect", "supports", "--kind", "observation", "--note", "capture", "--source", str(source))[0])
+        rc, _ = invoke("report", str(self.case), "--html", str(source))
+        self.assertNotEqual(0, rc)
+        self.assertEqual("original evidence", source.read_text(encoding="utf-8"))
+
     def test_view_command_terminal_dashboard(self):
         _, out = invoke("hypothesis", str(self.case), "--claim", "token desync", "--test", "skew clock")
         rc, view_out = invoke("view", str(self.case), "--no-color")
