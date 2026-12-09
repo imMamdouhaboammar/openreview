@@ -2,8 +2,9 @@ use crate::e2e::actions::E2eAction;
 use crate::e2e::normalizer::SemanticNormalizer;
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Anchor describing an expected DOM node delta.
@@ -55,25 +56,51 @@ impl ReplayEngine {
     /// Load a replay manifest from the cache directory.
     pub fn load_manifest(&self, test_name: &str) -> Result<Option<ReplayManifest>> {
         let file_path = self.manifest_path(test_name);
-        if !file_path.exists() {
-            return Ok(None);
+        if file_path.exists() {
+            let manifest = self.read_manifest(&file_path)?;
+            Self::verify_identity(&manifest, test_name, &file_path)?;
+            return Ok(Some(manifest));
         }
 
-        let content = fs::read_to_string(&file_path).map_err(|e| {
+        // Legacy caches used the lossy filename alone; accept one only when its
+        // embedded name matches, so an ambiguous legacy file is never handed
+        // to a different test that sanitized to the same name.
+        let legacy_path = self.legacy_manifest_path(test_name);
+        if legacy_path.exists() {
+            let manifest = self.read_manifest(&legacy_path)?;
+            Self::verify_identity(&manifest, test_name, &legacy_path)?;
+            return Ok(Some(manifest));
+        }
+
+        Ok(None)
+    }
+
+    fn read_manifest(&self, file_path: &Path) -> Result<ReplayManifest> {
+        let content = fs::read_to_string(file_path).map_err(|e| {
             AppError::Workflow(format!(
                 "Failed to read replay cache at {}: {e}",
                 file_path.display()
             ))
         })?;
 
-        let manifest: ReplayManifest = serde_json::from_str(&content).map_err(|e| {
+        serde_json::from_str(&content).map_err(|e| {
             AppError::Workflow(format!(
                 "Malformed replay cache JSON at {}: {e}",
                 file_path.display()
             ))
-        })?;
+        })
+    }
 
-        Ok(Some(manifest))
+    fn verify_identity(manifest: &ReplayManifest, test_name: &str, file_path: &Path) -> Result<()> {
+        if manifest.test_name != test_name {
+            return Err(AppError::Workflow(format!(
+                "Replay cache identity mismatch at {}: embedded test name '{}' does not match requested '{}'",
+                file_path.display(),
+                manifest.test_name,
+                test_name
+            )));
+        }
+        Ok(())
     }
 
     /// Save a replay manifest atomically using a temporary file and rename.
@@ -135,7 +162,22 @@ impl ReplayEngine {
     }
 
     fn manifest_path(&self, test_name: &str) -> PathBuf {
-        let safe_name: String = test_name
+        // The sanitized prefix alone is lossy, so the filename also carries a
+        // digest of the original name: distinct names get distinct files and
+        // traversal-like names can never escape the cache directory.
+        let safe_prefix: String = Self::sanitize(test_name).chars().take(48).collect();
+        let digest = hex::encode(Sha256::digest(test_name.as_bytes()));
+        self.cache_dir
+            .join(format!("{safe_prefix}-{digest}.replay.json"))
+    }
+
+    fn legacy_manifest_path(&self, test_name: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("{}.replay.json", Self::sanitize(test_name)))
+    }
+
+    fn sanitize(test_name: &str) -> String {
+        test_name
             .chars()
             .map(|c| {
                 if c.is_alphanumeric() || c == '-' || c == '_' {
@@ -144,8 +186,7 @@ impl ReplayEngine {
                     '_'
                 }
             })
-            .collect();
-        self.cache_dir.join(format!("{safe_name}.replay.json"))
+            .collect()
     }
 }
 
@@ -195,6 +236,101 @@ mod tests {
             loaded.steps[0].appeared_anchors[0].normalized_text,
             "Your Cart"
         );
+    }
+
+    fn manifest_for(test_name: &str, route: &str) -> ReplayManifest {
+        ReplayManifest {
+            test_name: test_name.to_string(),
+            initial_route: route.to_string(),
+            recorded_at: "2026-11-03T11:45:00Z".to_string(),
+            steps: vec![],
+        }
+    }
+
+    #[test]
+    fn test_distinct_names_coexist_without_collision() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        for (name, route) in [
+            ("checkout/a", "/a"),
+            ("checkout_a", "/b"),
+            ("checkout.a", "/c"),
+        ] {
+            engine
+                .save_manifest_atomic(&manifest_for(name, route))
+                .unwrap();
+        }
+
+        for (name, route) in [
+            ("checkout/a", "/a"),
+            ("checkout_a", "/b"),
+            ("checkout.a", "/c"),
+        ] {
+            let loaded = engine
+                .load_manifest(name)
+                .unwrap()
+                .expect("manifest exists");
+            assert_eq!(loaded.test_name, name);
+            assert_eq!(loaded.initial_route, route);
+        }
+    }
+
+    #[test]
+    fn test_load_rejects_mismatched_embedded_identity() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        // Plant a manifest whose embedded name differs from the requested name.
+        let path = engine.manifest_path("victim");
+        fs::create_dir_all(dir.path()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&manifest_for("other_test", "/x")).unwrap(),
+        )
+        .unwrap();
+
+        assert!(engine.load_manifest("victim").is_err());
+    }
+
+    #[test]
+    fn test_traversal_like_name_stays_in_cache_dir() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        let path = engine.manifest_path("../escape");
+        assert_eq!(path.parent(), Some(dir.path()));
+
+        engine
+            .save_manifest_atomic(&manifest_for("../escape", "/evil"))
+            .unwrap();
+        let loaded = engine
+            .load_manifest("../escape")
+            .unwrap()
+            .expect("manifest exists");
+        assert_eq!(loaded.test_name, "../escape");
+    }
+
+    #[test]
+    fn test_legacy_cache_accepted_only_when_identity_matches() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        // Legacy lossy filename for both "checkout/a" and "checkout_a".
+        let legacy = dir.path().join("checkout_a.replay.json");
+        fs::write(
+            &legacy,
+            serde_json::to_string_pretty(&manifest_for("checkout_a", "/legacy")).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = engine
+            .load_manifest("checkout_a")
+            .unwrap()
+            .expect("legacy manifest exists");
+        assert_eq!(loaded.initial_route, "/legacy");
+        // The same legacy file must not be handed to a different test name.
+        assert!(engine.load_manifest("checkout/a").is_err());
     }
 
     #[tokio::test]
