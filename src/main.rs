@@ -397,6 +397,7 @@ async fn main() -> Result<()> {
             };
 
             let outcome = coordinator.execute_bot_workflow(params).await?;
+            outcome.ensure_success()?;
             info!(
                 "Review completed: {} steps taken, {} comments posted",
                 outcome.steps_taken, outcome.replies_posted
@@ -456,11 +457,7 @@ async fn main() -> Result<()> {
             let sandbox: Arc<dyn SandboxDriver> = Arc::new(DockerSandboxDriver::default());
             let coordinator = WorkflowCoordinator::new(config, llm, sandbox);
             let outcome = coordinator.execute_bot_workflow(params).await?;
-            if !outcome.success {
-                return Err(AppError::Workflow(
-                    "GitHub Actions agent did not complete successfully".into(),
-                ));
-            }
+            outcome.ensure_success()?;
             info!(
                 "GitHub Actions agent completed {} steps",
                 outcome.steps_taken

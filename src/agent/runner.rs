@@ -37,6 +37,25 @@ pub struct AgentRunResult {
     pub error_message: Option<String>,
 }
 
+impl AgentRunResult {
+    /// Shared CLI exit-status gate: an Ok result that did not succeed must still fail the command, preserving its diagnostic.
+    pub fn ensure_success(&self) -> Result<()> {
+        if self.success {
+            return Ok(());
+        }
+        let diagnostic =
+            self.error_message
+                .clone()
+                .unwrap_or_else(|| match &self.termination_reason {
+                    AgentTerminationReason::ToolFailure(message)
+                    | AgentTerminationReason::VerificationFailure(message)
+                    | AgentTerminationReason::PublishingFailure(message) => message.clone(),
+                    reason => format!("agent terminated without success: {reason:?}"),
+                });
+        Err(AppError::Workflow(diagnostic))
+    }
+}
+
 pub struct AgentRunner<'a> {
     sandbox: &'a dyn SandboxInstance,
     github: Option<&'a GitHubClient>,
@@ -432,5 +451,55 @@ impl<'a> AgentRunner<'a> {
             }
             other => format!("Unknown tool: {other}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn unsuccessful_outcome_is_an_error_preserving_its_diagnostic() {
+        let outcome = AgentRunResult {
+            success: false,
+            termination_reason: AgentTerminationReason::StepLimitExceeded,
+            error_message: Some("Agent reached maximum execution limit of 20 steps".to_string()),
+            ..AgentRunResult::default()
+        };
+        let err = outcome.ensure_success().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Agent reached maximum execution limit of 20 steps"),
+            "diagnostic must be preserved, got: {err}"
+        );
+    }
+
+    #[test]
+    fn unsuccessful_outcome_without_message_uses_termination_reason() {
+        let outcome = AgentRunResult {
+            success: false,
+            termination_reason: AgentTerminationReason::ToolFailure(
+                "Review completed without a published report".to_string(),
+            ),
+            ..AgentRunResult::default()
+        };
+        let err = outcome.ensure_success().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Review completed without a published report"),
+            "termination diagnostic must be preserved, got: {err}"
+        );
+    }
+
+    #[test]
+    fn successful_outcome_with_no_findings_is_ok() {
+        // A successful review that posted no replies (no findings) is not a failure.
+        let outcome = AgentRunResult {
+            success: true,
+            replies_posted: 0,
+            termination_reason: AgentTerminationReason::Completed,
+            ..AgentRunResult::default()
+        };
+        assert!(outcome.ensure_success().is_ok());
     }
 }
