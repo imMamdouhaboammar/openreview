@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeCopyFilter, missingFiles } from './skill-copy-filter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -16,13 +17,7 @@ function copySkillFiles(targetPath) {
   const sourceDir = existsSync(distDir) ? distDir : rootDir;
   cpSync(sourceDir, targetPath, {
     recursive: true,
-    filter: (src) =>
-      !src.includes('.git') &&
-      !src.includes('node_modules') &&
-      !src.includes('rust/target') &&
-      !src.includes('evals') &&
-      !src.includes('cases') &&
-      !src.includes('__pycache__'),
+    filter: makeCopyFilter(sourceDir, ['.git', 'node_modules', 'target', 'evals', 'cases', '__pycache__']),
   });
   // Ensure SKILL.md is present at target root
   if (!existsSync(join(targetPath, 'SKILL.md'))) {
@@ -30,6 +25,8 @@ function copySkillFiles(targetPath) {
       cpSync(join(rootDir, 'SKILL.md'), join(targetPath, 'SKILL.md'));
     }
   }
+  // Callers may report success only when the mandatory artifact is verified.
+  return missingFiles(targetPath, ['SKILL.md']).length === 0;
 }
 
 function installSkills() {
@@ -65,9 +62,12 @@ function installSkills() {
   for (const target of targets) {
     try {
       if (existsSync(target.parent) || target.name === 'Universal Agent Kernel') {
-        copySkillFiles(target.path);
-        console.log(`  [PASS] Linked skill directly for ${target.name}.`);
-        installedCount++;
+        if (copySkillFiles(target.path)) {
+          console.log(`  [PASS] Linked skill directly for ${target.name}.`);
+          installedCount++;
+        } else {
+          console.log(`  [WARN] Skill copy incomplete for ${target.name}: SKILL.md missing after copy.`);
+        }
       }
     } catch (_) {
       // Continue to next target if directory is inaccessible
@@ -77,8 +77,11 @@ function installSkills() {
   if (installedCount === 0) {
     try {
       const defaultTarget = join(home, '.agents', 'skills', 'deep-digger');
-      copySkillFiles(defaultTarget);
-      console.log('  [PASS] Linked skill to ~/.agents/skills/deep-digger.');
+      if (copySkillFiles(defaultTarget)) {
+        console.log('  [PASS] Linked skill to ~/.agents/skills/deep-digger.');
+      } else {
+        console.log('  [WARN] Skill copy incomplete for ~/.agents/skills/deep-digger: SKILL.md missing after copy.');
+      }
     } catch (_) {}
   }
 }

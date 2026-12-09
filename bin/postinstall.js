@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeCopyFilter, missingFiles } from './skill-copy-filter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -50,17 +51,26 @@ function installAgentSkills() {
     try {
       if (existsSync(dirname(agent.path)) || agent.name === 'Universal Agent Kernel') {
         mkdirSync(agent.path, { recursive: true });
+        const incomplete = [];
         for (const skill of skillNames) {
           const src = join(distSkillsDir, skill);
           const dest = join(agent.path, skill);
           if (existsSync(src)) {
             cpSync(src, dest, {
               recursive: true,
-              filter: (p) => !p.includes('.git') && !p.includes('node_modules') && !p.includes('target'),
+              filter: makeCopyFilter(src, ['.git', 'node_modules', 'target']),
             });
+            // Report success only once the mandatory artifact is verified on disk.
+            if (existsSync(join(src, 'SKILL.md')) && missingFiles(dest, ['SKILL.md']).length > 0) {
+              incomplete.push(skill);
+            }
           }
         }
-        console.log(`  [PASS] Linked skills directly for ${agent.name}.`);
+        if (incomplete.length === 0) {
+          console.log(`  [PASS] Linked skills directly for ${agent.name}.`);
+        } else {
+          console.log(`  [WARN] Skill copy incomplete for ${agent.name}: missing SKILL.md for ${incomplete.join(', ')}.`);
+        }
       }
     } catch (_) {
       // Continue safely
