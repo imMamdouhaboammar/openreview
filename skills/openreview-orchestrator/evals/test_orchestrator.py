@@ -5,6 +5,7 @@ Tests intent routing, DAG compilation, review format validation, and safety inva
 """
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -84,6 +85,74 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("name: openreview-orchestrator", content)
         self.assertIn("Operating Modes & System DAG", content)
         self.assertIn("Review Taxonomy & Feedback Standards", content)
+
+
+class TestDistributedComposeTemplates(unittest.TestCase):
+    """Distributed Compose templates must satisfy the daemon startup contract
+    enforced by the root docker-compose.yml, Config::validate_for_serve and
+    validate_isolated_docker_backend (dedicated rootless backend, shared
+    workspace, persistent /data, mandatory fail-closed service inputs)."""
+
+    REPO_ROOT = Path(__file__).resolve().parents[3]
+    TEMPLATES = (
+        REPO_ROOT / "skills/openreview/assets/docker-compose.openreview.yml",
+        REPO_ROOT / "skills/openreview-orchestrator/assets/docker-compose.openreview.yml",
+    )
+
+    @staticmethod
+    def _env_entries(text):
+        entries = {}
+        for match in re.finditer(r"^\s*-\s*([A-Z][A-Z0-9_]*)=(.*)$", text, re.MULTILINE):
+            entries[match.group(1)] = match.group(2)
+        return entries
+
+    def _template_texts(self):
+        texts = []
+        for path in self.TEMPLATES:
+            self.assertTrue(path.exists(), f"missing distributed template: {path}")
+            texts.append(path.read_text(encoding="utf-8"))
+        return texts
+
+    def test_templates_match_each_other(self):
+        texts = self._template_texts()
+        self.assertEqual(texts[0], texts[1], "vendored Compose template copies diverged")
+
+    def test_templates_provision_every_root_env_input(self):
+        root = (self.REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        root_keys = set(self._env_entries(root))
+        for text in self._template_texts():
+            missing = root_keys - set(self._env_entries(text))
+            self.assertEqual(missing, set(), f"template omits root Compose inputs: {missing}")
+
+    def test_templates_fail_closed_on_mandatory_inputs(self):
+        for text in self._template_texts():
+            env = self._env_entries(text)
+            self.assertIn(":?", env["JOB_API_TOKEN"])
+            self.assertIn(":?", env["SANDBOX_WORKSPACE_DIR"])
+            self.assertRegex(
+                text,
+                r"\$\{SANDBOX_DOCKER_SOCKET:\?[^}]*\}:/run/openreview/docker\.sock",
+            )
+
+    def test_templates_use_isolated_rootless_backend(self):
+        for text in self._template_texts():
+            env = self._env_entries(text)
+            self.assertEqual(env["DOCKER_HOST"], "unix:///run/openreview/docker.sock")
+            mounts = "\n".join(
+                line for line in text.splitlines() if not line.lstrip().startswith("#")
+            )
+            self.assertNotIn("/var/run/docker.sock", mounts)
+            # Daemon and service must see the workspace at the same absolute path.
+            self.assertRegex(
+                text,
+                r"\$\{SANDBOX_WORKSPACE_DIR:\?[^}]*\}:\$\{SANDBOX_WORKSPACE_DIR:\?[^}]*\}",
+            )
+
+    def test_templates_persist_job_data_and_bind_loopback_only(self):
+        for text in self._template_texts():
+            self.assertIn("openreview_data:/data", text)
+            self.assertRegex(text, r"(?m)^volumes:\s*\n\s+openreview_data:")
+            self.assertIn("127.0.0.1:3000:3000", text)
 
 
 if __name__ == "__main__":
