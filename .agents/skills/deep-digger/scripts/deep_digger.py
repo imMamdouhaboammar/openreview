@@ -765,9 +765,13 @@ def cmd_bisect(args) -> None:
     argv = normalize_command(args.command)
 
     try:
-        subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], check=True, capture_output=True, timeout=60)
+        p_git_dir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], check=True, capture_output=True, text=True, timeout=60)
     except (subprocess.CalledProcessError, FileNotFoundError):
         raise ValueError("current directory is not inside a git repository") from None
+
+    # Refuse to hijack a bisect session this invocation does not own.
+    if (Path(p_git_dir.stdout.strip()) / "BISECT_START").exists():
+        raise ValueError("a git bisect session is already in progress; refusing to disturb it")
 
     start_cmd = ["git", "bisect", "start", args.bad, args.good]
     p_start = subprocess.run(start_cmd, capture_output=True, text=True, timeout=60)
@@ -781,7 +785,11 @@ def cmd_bisect(args) -> None:
     except subprocess.TimeoutExpired:
         output_text = ""
     finally:
-        subprocess.run(["git", "bisect", "reset"], capture_output=True, timeout=60)
+        # Only this invocation's session can be active here, so reset is safe; surface cleanup failures.
+        p_reset = subprocess.run(["git", "bisect", "reset"], capture_output=True, text=True, timeout=60)
+        reset_error = p_reset.stderr.strip() if p_reset.returncode != 0 else ""
+    if reset_error:
+        raise ValueError(f"git bisect reset failed: {reset_error}")
 
     culprit = None
     for line in output_text.splitlines():

@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -256,6 +257,59 @@ class CliTests(unittest.TestCase):
         self.assertEqual("tokens", result["granularity"])
         self.assertTrue(result["one_minimal_verified"])
         self.assertEqual("BUG", minimized_output.read_text(encoding="utf-8"))
+
+    def _make_bisect_repo(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+
+        def git(*argv):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@t", *argv],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q")
+        for i in range(1, 5):
+            (repo / "marker.txt").write_text(f"{'ok' if i == 1 else 'bug'}{i}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", f"c{i}")
+        commits = git("rev-list", "--reverse", "HEAD").splitlines()
+        return repo, git, commits
+
+    def _invoke_bisect(self, repo, hid, good, bad):
+        oracle = "import pathlib,sys; sys.exit(0 if 'ok' in pathlib.Path('marker.txt').read_text() else 1)"
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            return invoke("bisect", str(self.case), "--hypothesis", hid, "--good", good, "--bad", bad,
+                          "--allow-exec", "--", sys.executable, "-c", oracle)
+        finally:
+            os.chdir(cwd)
+
+    def test_bisect_refuses_preexisting_session(self):
+        repo, git, commits = self._make_bisect_repo()
+        _, out = invoke("hypothesis", str(self.case), "--claim", "marker regressed", "--test", "bisect")
+        hid = json.loads(out)["id"]
+        git("bisect", "start", commits[3], commits[0])
+        git("bisect", "bad", commits[3])
+        git("bisect", "good", commits[0])
+        log_before = git("bisect", "log")
+        head_before = git("rev-parse", "HEAD")
+        rc, _ = self._invoke_bisect(repo, hid, commits[0], commits[3])
+        self.assertNotEqual(0, rc)
+        self.assertTrue((repo / ".git" / "BISECT_START").exists())
+        self.assertEqual(log_before, git("bisect", "log"))
+        self.assertEqual(head_before, git("rev-parse", "HEAD"))
+        git("bisect", "reset")
+
+    def test_bisect_fresh_session_finds_culprit_and_cleans_up(self):
+        repo, git, commits = self._make_bisect_repo()
+        _, out = invoke("hypothesis", str(self.case), "--claim", "marker regressed", "--test", "bisect")
+        hid = json.loads(out)["id"]
+        head_before = git("rev-parse", "HEAD")
+        rc, out = self._invoke_bisect(repo, hid, commits[0], commits[3])
+        self.assertEqual(0, rc)
+        self.assertEqual(commits[1], json.loads(out)["culprit_commit"])
+        self.assertFalse((repo / ".git" / "BISECT_START").exists())
+        self.assertEqual(head_before, git("rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":
