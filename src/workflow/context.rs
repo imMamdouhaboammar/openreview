@@ -49,9 +49,22 @@ impl PullRequestContext {
             })?,
         };
         let latest_pr = gh_client.get_pull_request(owner, repo, pr_number).await?;
-        if latest_pr.head.sha != pr.head.sha {
+        if latest_pr.head.sha != pr.head.sha || latest_pr.head.r#ref != pr.head.r#ref {
             return Err(crate::error::AppError::Workflow(
                 "PR head moved during context retrieval; retry against a stable revision".into(),
+            ));
+        }
+        // The files/diff above are compared against the original base; a base
+        // that advanced or was retargeted mid-retrieval invalidates them.
+        if latest_pr.base.sha != pr.base.sha {
+            return Err(crate::error::AppError::Workflow(
+                "PR base moved during context retrieval; retry against a stable revision".into(),
+            ));
+        }
+        if latest_pr.base.r#ref != pr.base.r#ref {
+            return Err(crate::error::AppError::Workflow(
+                "PR base branch changed during context retrieval; retry against a stable revision"
+                    .into(),
             ));
         }
 
@@ -174,6 +187,137 @@ fn reconstruct_diff_from_patches(files: &[ChangedFile]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn pr_json(base_ref: &str, base_sha: &str, head_ref: &str, head_sha: &str) -> String {
+        serde_json::json!({
+            "id": 1,
+            "number": 7,
+            "title": "Review",
+            "body": null,
+            "changed_files": 1,
+            "head": {"ref": head_ref, "sha": head_sha, "repo": null},
+            "base": {"ref": base_ref, "sha": base_sha, "repo": null},
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "user": {"id": 1, "login": "owner"}
+        })
+        .to_string()
+    }
+
+    // Serves the four requests fetch makes: PR, files, diff, PR again.
+    async fn context_mock(
+        first_pr: String,
+        latest_pr: String,
+    ) -> (GitHubClient, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files = r#"[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1 @@\n-old\n+new"}]"#;
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let bodies = [first_pr, files.to_string(), diff.to_string(), latest_pr];
+        let server = tokio::spawn(async move {
+            for (index, body) in bodies.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 8192];
+                let bytes = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..bytes]).into_owned();
+                let content_type = match index {
+                    2 => "text/plain",
+                    _ => "application/json",
+                };
+                if index == 1 {
+                    assert!(
+                        request.contains("GET /repos/owner/repo/pulls/7/files"),
+                        "unexpected files request: {request}"
+                    );
+                } else if index == 2 {
+                    assert!(
+                        request.contains("application/vnd.github.v3.diff"),
+                        "unexpected diff request: {request}"
+                    );
+                } else {
+                    assert!(
+                        request.starts_with("GET /repos/owner/repo/pulls/7 HTTP/1.1"),
+                        "unexpected PR request: {request}"
+                    );
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (
+            GitHubClient::with_base_url("test-token".into(), format!("http://{addr}")).unwrap(),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn stable_base_and_head_context_is_accepted() {
+        let pr = pr_json("main", "base-a", "feature", "head-a");
+        let (client, server) = context_mock(pr.clone(), pr).await;
+        let context = PullRequestContext::fetch(&client, "owner", "repo", 7)
+            .await
+            .unwrap();
+        assert_eq!(context.base_branch, "main");
+        assert_eq!(context.base_sha, "base-a");
+        assert_eq!(context.head_sha, "head-a");
+        assert_eq!(context.changed_files.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn moved_base_during_retrieval_is_rejected() {
+        let (client, server) = context_mock(
+            pr_json("main", "base-a", "feature", "head-a"),
+            pr_json("main", "base-b", "feature", "head-a"),
+        )
+        .await;
+        let error = PullRequestContext::fetch(&client, "owner", "repo", 7)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("base moved"),
+            "changed base was not rejected as stale context: {error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retargeted_base_branch_during_retrieval_is_rejected() {
+        let (client, server) = context_mock(
+            pr_json("main", "base-a", "feature", "head-a"),
+            pr_json("release", "base-a", "feature", "head-a"),
+        )
+        .await;
+        let error = PullRequestContext::fetch(&client, "owner", "repo", 7)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("base branch changed"),
+            "retargeted base was not rejected as stale context: {error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn moved_head_during_retrieval_is_rejected() {
+        let (client, server) = context_mock(
+            pr_json("main", "base-a", "feature", "head-a"),
+            pr_json("main", "base-a", "feature", "head-b"),
+        )
+        .await;
+        let error = PullRequestContext::fetch(&client, "owner", "repo", 7)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("head moved"),
+            "changed head was not rejected as stale context: {error}"
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn reconstructs_a_complete_renamed_and_deleted_file_diff() {
