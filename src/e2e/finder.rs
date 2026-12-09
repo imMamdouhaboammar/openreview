@@ -150,6 +150,15 @@ fn sanitize_report_action(action: &mut E2eAction, sanitizer: &SecuritySanitizer)
     }
 }
 
+/// A minimized failing sequence plus whether its 1-minimality was verified
+/// against the failure oracle (see
+/// [`E2eErrorFinder::minimize_failing_sequence_verified`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinimizedSequence {
+    pub sequence: Vec<E2eAction>,
+    pub verified_minimal: bool,
+}
+
 /// Autonomous End-to-End Error Finder and Causal Delta Minimizer.
 pub struct E2eErrorFinder {
     pub normalizer: SemanticNormalizer,
@@ -174,35 +183,64 @@ impl E2eErrorFinder {
 
     /// Perform Delta Debugging (ddmin) to minimize a failing sequence of E2E actions
     /// down to the 1-minimal subsequence that still reproduces the failure.
+    ///
+    /// The returned sequence is only known to be 1-minimal when the full
+    /// sequence reproduced the failure; use
+    /// [`Self::minimize_failing_sequence_verified`] when the caller needs
+    /// that proof status instead of assuming it.
     pub async fn minimize_failing_sequence<F, Fut>(
         &self,
         full_sequence: &[E2eAction],
-        mut failure_oracle: F,
+        failure_oracle: F,
     ) -> Vec<E2eAction>
     where
         F: FnMut(Vec<E2eAction>) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
+        self.minimize_failing_sequence_verified(full_sequence, failure_oracle)
+            .await
+            .sequence
+    }
+
+    /// Minimize like [`Self::minimize_failing_sequence`], but also report
+    /// whether the result is a verified 1-minimal reproducer.
+    ///
+    /// A leading `Navigate` action is an intentional fixed anchor: it is
+    /// never a removal candidate, and 1-minimality is proven over the
+    /// remaining actions only. `verified_minimal` is `false` when the
+    /// supplied sequence does not reproduce the failure — such a baseline
+    /// is returned unchanged and must not be reported as 1-minimal.
+    pub async fn minimize_failing_sequence_verified<F, Fut>(
+        &self,
+        full_sequence: &[E2eAction],
+        mut failure_oracle: F,
+    ) -> MinimizedSequence
+    where
+        F: FnMut(Vec<E2eAction>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         if full_sequence.is_empty() {
-            return Vec::new();
+            return MinimizedSequence {
+                sequence: Vec::new(),
+                verified_minimal: false,
+            };
         }
 
-        // If even the full sequence doesn't fail, return as is
+        // An unverified baseline proves nothing about minimality.
         if !failure_oracle(full_sequence.to_vec()).await {
-            return full_sequence.to_vec();
+            return MinimizedSequence {
+                sequence: full_sequence.to_vec(),
+                verified_minimal: false,
+            };
         }
 
-        // Separate leading Navigate action (if any) as an anchor
+        // Separate leading Navigate action (if any) as a fixed anchor
         let (prefix, mut to_minimize) =
             if matches!(full_sequence.first(), Some(E2eAction::Navigate { .. })) {
                 (vec![full_sequence[0].clone()], full_sequence[1..].to_vec())
             } else {
                 (Vec::new(), full_sequence.to_vec())
             };
-
-        if to_minimize.is_empty() {
-            return prefix;
-        }
 
         let mut granularity = 2;
 
@@ -233,15 +271,34 @@ impl E2eErrorFinder {
 
             if !reduced {
                 if granularity >= to_minimize.len() {
-                    break; // 1-minimal reached!
+                    break;
                 }
                 granularity = (granularity * 2).min(to_minimize.len());
             }
         }
 
+        // Final validation: the chunk loop stops at a singleton body without
+        // ever testing its removal, so prove 1-minimality action by action.
+        let mut i = 0;
+        while i < to_minimize.len() {
+            let mut candidate_body = to_minimize.clone();
+            candidate_body.remove(i);
+            let mut candidate = prefix.clone();
+            candidate.extend(candidate_body.iter().cloned());
+            // An empty sequence cannot reproduce anything; never reduce to it.
+            if !candidate.is_empty() && failure_oracle(candidate).await {
+                to_minimize = candidate_body;
+            } else {
+                i += 1;
+            }
+        }
+
         let mut result = prefix;
         result.extend(to_minimize);
-        result
+        MinimizedSequence {
+            sequence: result,
+            verified_minimal: true,
+        }
     }
 
     /// Build a complete, evidence-gated E2eFinding from failure artifacts.
@@ -318,6 +375,156 @@ mod tests {
         assert!(minimal.len() < full_steps.len());
         assert!(minimal.iter().any(|s| matches!(s, E2eAction::Click { locator: Locator::Selector(sel) } if sel == "#checkout-btn")));
         assert!(matches!(minimal.first(), Some(E2eAction::Navigate { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_validates_singleton_body_removal() {
+        let finder = E2eErrorFinder::new();
+
+        // Navigation alone reproduces the failure; the trailing Click is noise.
+        let full_steps = vec![
+            E2eAction::Navigate {
+                url: "/checkout".to_string(),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#optional-banner".to_string()),
+            },
+        ];
+
+        let minimal = finder
+            .minimize_failing_sequence(&full_steps, |steps| async move {
+                steps
+                    .iter()
+                    .any(|s| matches!(s, E2eAction::Navigate { .. }))
+            })
+            .await;
+
+        assert_eq!(minimal.len(), 1);
+        assert!(matches!(minimal.first(), Some(E2eAction::Navigate { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_singleton_proof_marks_navigation_only_result_verified() {
+        let finder = E2eErrorFinder::new();
+        let full_steps = vec![
+            E2eAction::Navigate {
+                url: "/checkout".to_string(),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#optional-banner".to_string()),
+            },
+        ];
+
+        let result = finder
+            .minimize_failing_sequence_verified(&full_steps, |steps| async move {
+                steps
+                    .iter()
+                    .any(|s| matches!(s, E2eAction::Navigate { .. }))
+            })
+            .await;
+
+        assert_eq!(result.sequence.len(), 1);
+        assert!(result.verified_minimal);
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_retains_essential_singleton_action() {
+        let finder = E2eErrorFinder::new();
+        let full_steps = vec![
+            E2eAction::Navigate {
+                url: "/checkout".to_string(),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#pay-now".to_string()),
+            },
+        ];
+
+        let result = finder
+            .minimize_failing_sequence_verified(&full_steps, |steps| async move {
+                // Fails only when the essential Click is present
+                steps.iter().any(|s| {
+                    matches!(s, E2eAction::Click { locator: Locator::Selector(sel) } if sel == "#pay-now")
+                })
+            })
+            .await;
+
+        assert_eq!(result.sequence.len(), 2);
+        assert!(matches!(
+            result.sequence.get(1),
+            Some(E2eAction::Click { locator: Locator::Selector(sel) }) if sel == "#pay-now"
+        ));
+        assert!(result.verified_minimal);
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_chunk_reduction_to_removable_singleton_is_validated() {
+        let finder = E2eErrorFinder::new();
+        // Chunk removal can shrink the body straight to one action; that
+        // survivor must still face the singleton-removal check.
+        let full_steps = vec![
+            E2eAction::Navigate {
+                url: "/checkout".to_string(),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#a".to_string()),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#b".to_string()),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#c".to_string()),
+            },
+        ];
+
+        let result = finder
+            .minimize_failing_sequence_verified(&full_steps, |steps| async move {
+                steps
+                    .iter()
+                    .any(|s| matches!(s, E2eAction::Navigate { .. }))
+            })
+            .await;
+
+        assert_eq!(result.sequence.len(), 1);
+        assert!(result.verified_minimal);
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_empty_body_navigation_only_sequence() {
+        let finder = E2eErrorFinder::new();
+        let full_steps = vec![E2eAction::Navigate {
+            url: "/down".to_string(),
+        }];
+
+        let result = finder
+            .minimize_failing_sequence_verified(
+                &full_steps,
+                |steps| async move { !steps.is_empty() },
+            )
+            .await;
+
+        assert_eq!(result.sequence.len(), 1);
+        assert!(result.verified_minimal);
+    }
+
+    #[tokio::test]
+    async fn test_ddmin_non_reproducing_baseline_is_not_verified_minimal() {
+        let finder = E2eErrorFinder::new();
+        let full_steps = vec![
+            E2eAction::Navigate {
+                url: "/ok".to_string(),
+            },
+            E2eAction::Click {
+                locator: Locator::Selector("#fine".to_string()),
+            },
+        ];
+
+        let result = finder
+            .minimize_failing_sequence_verified(&full_steps, |_steps| async move { false })
+            .await;
+
+        // Returned unchanged, with no verified minimality claim.
+        assert_eq!(result.sequence, full_steps);
+        assert!(!result.verified_minimal);
     }
 
     #[test]
