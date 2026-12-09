@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from deep_digger import main, ddmin, classify_case, run_command  # noqa: E402
+from deep_digger import main, ddmin, classify_case, run_command, analyze_trace_payload  # noqa: E402
 
 
 def invoke(*args):
@@ -181,6 +181,65 @@ class CliTests(unittest.TestCase):
         self.assertEqual("supports", ev["effect"])
         self.assertEqual(1, ev["trace_metadata"]["failing_count"])
         self.assertEqual(64, len(ev["sha256"]))
+
+    def test_trace_ingestion_otlp_envelope_counts_nested_spans(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "downstream timeout", "--test", "inspect span")
+        hid = json.loads(out)["id"]
+        trace_file = self.root / "otlp-trace.json"
+        trace_file.write_text(json.dumps({
+            "resourceSpans": [
+                {"resource": {"attributes": []}, "scopeSpans": [{"scope": {"name": "svc-a"}, "spans": [
+                    {"name": "failed-operation", "status": {"code": 2, "message": "db timeout"}},
+                    {"name": "ok-operation", "status": {"code": 1}},
+                ]}]},
+                {"resource": {"attributes": []}, "scopeSpans": [{"scope": {"name": "svc-b"}, "spans": [
+                    {"name": "other-ok", "status": {"code": "STATUS_CODE_OK"}},
+                ]}]},
+            ]
+        }), encoding="utf-8")
+        rc, out = invoke("trace", str(self.case), "--hypothesis", hid, "--file", str(trace_file))
+        self.assertEqual(0, rc)
+        ev = json.loads(out)
+        self.assertEqual(3, ev["trace_metadata"]["total_items"])
+        self.assertEqual(1, ev["trace_metadata"]["failing_count"])
+        self.assertEqual("failed-operation", ev["trace_metadata"]["failing_items"][0]["name"])
+        self.assertEqual("supports", ev["effect"])
+
+    def test_otlp_empty_envelope_is_zero_spans(self):
+        result = analyze_trace_payload({"resourceSpans": []})
+        self.assertEqual(0, result["total_items"])
+        self.assertEqual(0, result["failing_count"])
+
+    def test_otlp_exception_event_attributes_are_normalized(self):
+        result = analyze_trace_payload({"resourceSpans": [{"scopeSpans": [{"spans": [
+            {"name": "handler", "status": {"code": 1}, "events": [
+                {"name": "exception", "attributes": [
+                    {"key": "exception.type", "value": {"stringValue": "ValueError"}},
+                    {"key": "exception.message", "value": {"stringValue": "boom"}},
+                ]},
+            ]},
+        ]}]}]})
+        self.assertEqual(1, result["total_items"])
+        self.assertEqual(1, result["failing_count"])
+        self.assertIn("ValueError", result["failing_items"][0]["description"])
+
+    def test_unsupported_trace_shapes_are_rejected(self):
+        for bad in ({"somethingElse": 42}, "not-a-trace", 42,
+                    {"resourceSpans": "nope"},
+                    {"resourceSpans": [{"scopeSpans": "nope"}]},
+                    {"resourceSpans": [{"scopeSpans": [{"spans": "nope"}]}]},
+                    {"resourceSpans": [{}]},
+                    {"spans": "nope"}):
+            with self.assertRaises(ValueError, msg=f"payload {bad!r} must be rejected"):
+                analyze_trace_payload(bad)
+
+    def test_trace_ingestion_rejects_unsupported_file(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "bad export", "--test", "inspect span")
+        hid = json.loads(out)["id"]
+        trace_file = self.root / "bogus-trace.json"
+        trace_file.write_text(json.dumps({"somethingElse": []}), encoding="utf-8")
+        rc, _ = invoke("trace", str(self.case), "--hypothesis", hid, "--file", str(trace_file))
+        self.assertEqual(2, rc)
 
     def test_causal_link_dag_and_cycle_prevention(self):
         _, out1 = invoke("hypothesis", str(self.case), "--claim", "buffer leak", "--test", "leak test")

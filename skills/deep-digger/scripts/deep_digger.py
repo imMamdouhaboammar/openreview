@@ -250,12 +250,54 @@ def cmd_experiment(args) -> None:
                       "outcomes": record["outcomes"]}))
 
 
+def flatten_otlp_spans(resource_spans: any) -> list:
+    # OTLP file exporters nest spans as resourceSpans[].scopeSpans[].spans[].
+    if not isinstance(resource_spans, list):
+        raise ValueError("unsupported trace payload: resourceSpans must be a list")
+    spans = []
+    for resource in resource_spans:
+        if not isinstance(resource, dict):
+            raise ValueError("unsupported trace payload: resourceSpans entries must be objects")
+        groups = resource.get("scopeSpans")
+        if groups is None and isinstance(resource.get("spans"), list):
+            groups = [resource]
+        if not isinstance(groups, list):
+            raise ValueError("unsupported trace payload: scopeSpans must be a list")
+        for scope in groups:
+            if not isinstance(scope, dict) or not isinstance(scope.get("spans"), list):
+                raise ValueError("unsupported trace payload: scopeSpans entries must contain a spans list")
+            for span in scope["spans"]:
+                if not isinstance(span, dict):
+                    raise ValueError("unsupported trace payload: spans must be objects")
+                spans.append(span)
+    return spans
+
+
+def normalize_otlp_attributes(attrs: any) -> dict:
+    # OTLP encodes event attributes as [{key, value: {stringValue: ...}}]; flat dicts pass through.
+    if isinstance(attrs, dict):
+        return attrs
+    normalized = {}
+    if isinstance(attrs, list):
+        for attr in attrs:
+            if isinstance(attr, dict) and "key" in attr:
+                value = attr.get("value", "")
+                if isinstance(value, dict):
+                    value = next(iter(value.values()), "") if value else ""
+                normalized[str(attr["key"])] = value
+    return normalized
+
+
 def analyze_trace_payload(data: any) -> dict:
     spans = []
     if isinstance(data, list):
         spans = data
     elif isinstance(data, dict):
-        if "spans" in data and isinstance(data["spans"], list):
+        if "resourceSpans" in data:
+            spans = flatten_otlp_spans(data["resourceSpans"])
+        elif "spans" in data:
+            if not isinstance(data["spans"], list):
+                raise ValueError("unsupported trace payload: spans must be a list")
             spans = data["spans"]
         elif "log" in data and isinstance(data["log"], dict) and "entries" in data["log"]:
             entries = data["log"]["entries"]
@@ -273,8 +315,12 @@ def analyze_trace_payload(data: any) -> dict:
                 "failing_items": failing,
                 "summary": f"{len(failing)} failing HTTP requests across {len(entries)} entries"
             }
-        else:
+        elif {"name", "operation_name", "title", "status", "events", "error"} & data.keys():
             spans = [data]
+        else:
+            raise ValueError("unsupported trace payload: expected a span list, an OTLP resourceSpans envelope, or HAR")
+    else:
+        raise ValueError("unsupported trace payload: expected a span list, an OTLP resourceSpans envelope, or HAR")
 
     failing = []
     for s in spans:
@@ -295,13 +341,13 @@ def analyze_trace_payload(data: any) -> dict:
         if isinstance(events, list):
             for ev in events:
                 if isinstance(ev, dict) and ("exception" in str(ev.get("name", "")).lower() or "error" in str(ev.get("name", "")).lower()):
-                    attrs = ev.get("attributes", {})
+                    attrs = normalize_otlp_attributes(ev.get("attributes", {}))
                     exc_type = attrs.get("exception.type") or attrs.get("type") or "Exception"
                     exc_msg = attrs.get("exception.message") or attrs.get("message") or ""
                     exceptions.append(f"{exc_type}: {exc_msg}".strip(": "))
 
         is_error = (
-            status_code.upper() in {"ERROR", "2", "FAIL", "FAILED"} or
+            status_code.upper() in {"ERROR", "2", "FAIL", "FAILED", "STATUS_CODE_ERROR"} or
             s.get("error") is True or
             bool(exceptions)
         )
