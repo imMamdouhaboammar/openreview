@@ -57,6 +57,24 @@ fn read_review_quota(name: &str, default: usize) -> Result<usize> {
     Ok(value)
 }
 
+// An absent or empty LLM_MODEL means "use the provider's own default";
+// Compose passes the variable through empty when the host omits it, so both
+// spellings must resolve identically.
+fn resolve_model_name(provider: &str, configured: Option<&str>) -> String {
+    match configured {
+        Some(model) if !model.trim().is_empty() => model.to_string(),
+        _ => match provider {
+            "openai" => "gpt-4o".to_string(),
+            "gemini" => "gemini-2.5-flash".to_string(),
+            "ollama" => "deepseek-r1:latest".to_string(),
+            // Aggregators have no single safe default model; require an exact
+            // identifier from the customer's own account / subscription.
+            "openrouter" | "opencode" | "opencode_go" | "opencode_custom" => String::new(),
+            _ => "claude-3-7-sonnet-20250219".to_string(),
+        },
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let github_app_id = env::var("GITHUB_APP_ID").unwrap_or_default();
@@ -137,15 +155,7 @@ impl Config {
             .unwrap_or_else(|_| "anthropic".to_string())
             .to_lowercase();
 
-        let model_name = env::var("LLM_MODEL").unwrap_or_else(|_| match llm_provider.as_str() {
-            "openai" => "gpt-4o".to_string(),
-            "gemini" => "gemini-2.5-flash".to_string(),
-            "ollama" => "deepseek-r1:latest".to_string(),
-            // Aggregators have no single safe default model; require an exact
-            // identifier from the customer's own account / subscription.
-            "openrouter" | "opencode" | "opencode_go" | "opencode_custom" => String::new(),
-            _ => "claude-3-7-sonnet-20250219".to_string(),
-        });
+        let model_name = resolve_model_name(&llm_provider, env::var("LLM_MODEL").ok().as_deref());
 
         let anthropic_api_key = env::var("ANTHROPIC_API_KEY").ok();
         let openai_api_key = env::var("OPENAI_API_KEY").ok();
@@ -397,5 +407,72 @@ impl Config {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_model_name;
+
+    #[test]
+    fn omitted_model_uses_provider_specific_default() {
+        assert_eq!(
+            resolve_model_name("anthropic", None),
+            "claude-3-7-sonnet-20250219"
+        );
+        assert_eq!(resolve_model_name("openai", None), "gpt-4o");
+        assert_eq!(resolve_model_name("gemini", None), "gemini-2.5-flash");
+        assert_eq!(resolve_model_name("ollama", None), "deepseek-r1:latest");
+        // Aggregators have no safe default; the model stays empty so
+        // validation can require an explicit identifier.
+        for provider in ["openrouter", "opencode", "opencode_go", "opencode_custom"] {
+            assert_eq!(resolve_model_name(provider, None), "", "{provider}");
+        }
+    }
+
+    #[test]
+    fn empty_model_is_treated_as_omitted() {
+        // Compose passes LLM_MODEL through as an empty string when the host
+        // does not set it; that must resolve exactly like an absent variable.
+        assert_eq!(resolve_model_name("openai", Some("")), "gpt-4o");
+        assert_eq!(resolve_model_name("gemini", Some("  ")), "gemini-2.5-flash");
+        assert_eq!(resolve_model_name("openrouter", Some("")), "");
+    }
+
+    #[test]
+    fn explicit_model_is_preserved_for_every_provider() {
+        for provider in ["anthropic", "openai", "gemini", "ollama", "openrouter"] {
+            assert_eq!(
+                resolve_model_name(provider, Some("my-model-1")),
+                "my-model-1",
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn compose_files_do_not_inject_a_provider_independent_model_default() {
+        for (name, contents) in [
+            ("docker-compose.yml", include_str!("../docker-compose.yml")),
+            (
+                "skills/openreview/assets/docker-compose.openreview.yml",
+                include_str!("../skills/openreview/assets/docker-compose.openreview.yml"),
+            ),
+            (
+                "skills/openreview-orchestrator/assets/docker-compose.openreview.yml",
+                include_str!(
+                    "../skills/openreview-orchestrator/assets/docker-compose.openreview.yml"
+                ),
+            ),
+        ] {
+            assert!(
+                contents.contains("LLM_MODEL=${LLM_MODEL:-}"),
+                "{name} must pass LLM_MODEL through without a baked-in default"
+            );
+            assert!(
+                !contents.contains("LLM_MODEL=${LLM_MODEL:-claude"),
+                "{name} must not inject the Anthropic model for other providers"
+            );
+        }
     }
 }
