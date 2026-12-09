@@ -23,6 +23,11 @@ pub fn format_pr_comment(body: &str) -> Option<String> {
         }
     }
 
+    // Stripping the legacy footer can leave nothing substantive behind.
+    if content.is_empty() {
+        return None;
+    }
+
     // The formatter may be used again on retries; do not duplicate branding.
     if content.starts_with(BRAND_HEADER) && content.ends_with(BRAND_FOOTER) {
         return Some(content.to_string());
@@ -45,6 +50,13 @@ mod tests {
         assert!(!formatted.contains("openreview-rs"));
         assert_eq!(formatted.matches("OpenReview logo").count(), 1);
         assert_eq!(format_pr_comment(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn rejects_footer_only_and_separator_plus_footer() {
+        assert!(format_pr_comment(LEGACY_FOOTER).is_none());
+        assert!(format_pr_comment(&format!("---\n{LEGACY_FOOTER}")).is_none());
+        assert!(format_pr_comment(&format!("  \n---\n{LEGACY_FOOTER}  ")).is_none());
     }
 
     #[test]
