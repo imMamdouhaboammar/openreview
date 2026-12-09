@@ -257,6 +257,34 @@ class CliTests(unittest.TestCase):
         self.assertTrue(result["one_minimal_verified"])
         self.assertEqual("BUG", minimized_output.read_text(encoding="utf-8"))
 
+    def test_token_minimization_preserves_crlf_baseline(self):
+        failing_input = self.root / "crlf_bug.txt"
+        minimized_output = self.root / "crlf_min.txt"
+        failing_input.write_bytes(b"noise\r\nBUG\r\nmore\r\n")
+        oracle = ("import sys; "
+                  "content = open(sys.argv[1], newline='').read(); "
+                  "sys.exit(1 if 'BUG\\r\\n' in content else 0)")
+        rc, out = invoke("minimize", "--input", str(failing_input), "--output", str(minimized_output),
+                         "--granularity", "tokens", "--repeats", "2", "--allow-exec",
+                         "--", sys.executable, "-c", oracle, "{input}")
+        self.assertEqual(0, rc)
+        self.assertTrue(json.loads(out)["one_minimal_verified"])
+        self.assertEqual(b"BUG\r\n", minimized_output.read_bytes())
+
+    def test_token_minimization_preserves_lone_cr_baseline(self):
+        failing_input = self.root / "cr_bug.txt"
+        minimized_output = self.root / "cr_min.txt"
+        failing_input.write_bytes(b"noise\rBUG\rmore\r")
+        oracle = ("import sys; "
+                  "content = open(sys.argv[1], newline='').read(); "
+                  "sys.exit(1 if 'BUG\\r' in content else 0)")
+        rc, out = invoke("minimize", "--input", str(failing_input), "--output", str(minimized_output),
+                         "--granularity", "tokens", "--repeats", "2", "--allow-exec",
+                         "--", sys.executable, "-c", oracle, "{input}")
+        self.assertEqual(0, rc)
+        self.assertTrue(json.loads(out)["one_minimal_verified"])
+        self.assertEqual(b"BUG\r", minimized_output.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

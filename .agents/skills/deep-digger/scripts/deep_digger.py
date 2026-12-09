@@ -1026,7 +1026,9 @@ def cmd_minimize(args) -> None:
     
     granularity = getattr(args, "granularity", "lines")
     if granularity == "tokens":
-        text = input_path.read_text(encoding="utf-8")
+        # newline='' preserves original line terminators, as in line mode.
+        with input_path.open("r", encoding="utf-8", newline="") as stream:
+            text = stream.read()
         chunks = re.findall(r"\w+|\s+|[^\w\s]", text)
     else:
         # newline='' preserves line terminators on all platforms.
