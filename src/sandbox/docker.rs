@@ -351,11 +351,12 @@ impl Default for DockerSandboxDriver {
 impl SandboxDriver for DockerSandboxDriver {
     async fn create_sandbox(
         &self,
-        repo_full_name: &str,
-        branch: &str,
+        target: &crate::sandbox::traits::CheckoutTarget,
         token: &str,
         mode: WorkflowMode,
     ) -> Result<Box<dyn SandboxInstance>> {
+        let repo_full_name = target.repo_full_name.as_str();
+        let branch = target.branch.as_str();
         let temp_dir = tempfile::Builder::new()
             .prefix("openreview-job-")
             .tempdir_in(&self.workspace_root)
@@ -429,6 +430,21 @@ impl SandboxDriver for DockerSandboxDriver {
             return Err(AppError::Sandbox(
                 "git clone failed for docker sandbox".to_string(),
             ));
+        }
+
+        // Bind the checkout to the resolved PR head revision before any
+        // investigation; a branch that moved since context fetch is fetched
+        // back to the exact commit or rejected outright.
+        if let Some(sha) = &target.sha {
+            let askpass_str = askpass.to_string_lossy().into_owned();
+            crate::sandbox::traits::bind_checkout_to_revision(
+                &work_path,
+                sha,
+                &[
+                    ("GIT_ASKPASS", &askpass_str),
+                    ("OPENREVIEW_GIT_TOKEN", token),
+                ],
+            )?;
         }
 
         // CRITICAL SECURITY FIX: Sanitize origin remote URL immediately so that the token

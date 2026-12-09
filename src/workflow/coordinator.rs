@@ -227,15 +227,21 @@ impl WorkflowCoordinator {
             }
         }
 
-        // 6. Create Ephemeral Sandbox & Clone Branch
+        // 6. Create Ephemeral Sandbox & Clone Branch. With PR context the
+        // checkout is bound to the resolved head repo + revision; without it
+        // (unauthenticated standalone runs) fall back to the base repo and
+        // any caller-supplied head SHA, which drivers still verify.
+        let checkout_target = match &pr_context {
+            Some(ctx) => ctx.checkout_target()?,
+            None => crate::sandbox::traits::CheckoutTarget {
+                repo_full_name: params.repo_full_name.clone(),
+                branch: params.pr_branch.clone(),
+                sha: params.head_sha.clone(),
+            },
+        };
         let sandbox = self
             .sandbox_driver
-            .create_sandbox(
-                &params.repo_full_name,
-                &params.pr_branch,
-                &token,
-                params.mode,
-            )
+            .create_sandbox(&checkout_target, &token, params.mode)
             .await?;
         let work_dir = sandbox.work_dir().to_path_buf();
 

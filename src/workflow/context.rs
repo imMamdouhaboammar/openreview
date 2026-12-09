@@ -13,6 +13,7 @@ pub struct PullRequestContext {
     pub base_sha: String,
     pub head_branch: String,
     pub head_sha: String,
+    pub head_repo_full_name: String,
     pub is_fork: bool,
     pub diff: String,
     pub changed_files: Vec<ChangedFile>,
@@ -78,9 +79,26 @@ impl PullRequestContext {
             base_sha: pr.base.sha,
             head_branch: pr.head.r#ref,
             head_sha: pr.head.sha,
+            head_repo_full_name: head_repo_name,
             is_fork,
             diff,
             changed_files,
+        })
+    }
+
+    /// The sandbox must check out the resolved head revision from the head
+    /// repository itself — never the base repository by branch name, which
+    /// breaks fork PRs and can silently substitute a same-named branch.
+    pub fn checkout_target(&self) -> Result<crate::sandbox::traits::CheckoutTarget> {
+        if self.head_repo_full_name.trim().is_empty() {
+            return Err(AppError::Workflow(
+                "PR head repository is unavailable (for example a deleted fork); cannot bind the sandbox checkout to the resolved head revision".into(),
+            ));
+        }
+        Ok(crate::sandbox::traits::CheckoutTarget {
+            repo_full_name: self.head_repo_full_name.clone(),
+            branch: self.head_branch.clone(),
+            sha: Some(self.head_sha.clone()),
         })
     }
 
@@ -217,6 +235,37 @@ mod tests {
         assert!(reconstruct_diff_from_patches(&files).is_err());
     }
 
+    fn test_context(head_repo: &str) -> PullRequestContext {
+        PullRequestContext {
+            repo_full_name: "base/repo".into(),
+            pr_number: 7,
+            title: "t".into(),
+            description: String::new(),
+            base_branch: "main".into(),
+            base_sha: "base".into(),
+            head_branch: "feature".into(),
+            head_sha: "headsha".into(),
+            head_repo_full_name: head_repo.into(),
+            is_fork: head_repo != "base/repo",
+            diff: String::new(),
+            changed_files: vec![],
+        }
+    }
+
+    #[test]
+    fn checkout_target_binds_fork_head_repo_and_revision() {
+        let target = test_context("contributor/repo").checkout_target().unwrap();
+        assert_eq!(target.repo_full_name, "contributor/repo");
+        assert_eq!(target.branch, "feature");
+        assert_eq!(target.sha.as_deref(), Some("headsha"));
+    }
+
+    #[test]
+    fn checkout_target_rejects_a_missing_head_repository() {
+        let err = test_context("").checkout_target().unwrap_err();
+        assert!(err.to_string().contains("head repository is unavailable"));
+    }
+
     #[test]
     fn prompt_context_multibyte_diff_boundary() {
         let context = PullRequestContext {
@@ -228,6 +277,7 @@ mod tests {
             base_sha: "base".into(),
             head_branch: "fix".into(),
             head_sha: "head".into(),
+            head_repo_full_name: "owner/repo".into(),
             is_fork: false,
             diff: format!("{}🚀", "x".repeat(29_999)),
             changed_files: vec![],

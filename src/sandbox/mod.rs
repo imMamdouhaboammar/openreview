@@ -8,4 +8,6 @@ pub use detect::{InstallCommand, detect_install_command};
 pub use docker::{DockerSandbox, DockerSandboxDriver};
 pub use local::{LocalSandbox, LocalSandboxDriver};
 pub use path::safe_resolve_path;
-pub use traits::{CommandOutput, SandboxDriver, SandboxInstance};
+pub use traits::{
+    CheckoutTarget, CommandOutput, SandboxDriver, SandboxInstance, bind_checkout_to_revision,
+};

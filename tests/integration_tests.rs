@@ -1192,6 +1192,7 @@ async fn test_pr_context_formatting() {
         base_sha: "abc1234".to_string(),
         head_branch: "patch-1".to_string(),
         head_sha: "def5678".to_string(),
+        head_repo_full_name: "contributor/repo".to_string(),
         is_fork: true,
         diff: "diff --git a/src/lib.rs b/src/lib.rs\n+ safe_code();".to_string(),
         changed_files: vec![openreview::github::types::ChangedFile {

@@ -177,11 +177,12 @@ pub struct LocalSandboxDriver;
 impl SandboxDriver for LocalSandboxDriver {
     async fn create_sandbox(
         &self,
-        repo_full_name: &str,
-        branch: &str,
+        target: &crate::sandbox::traits::CheckoutTarget,
         token: &str,
         _mode: WorkflowMode,
     ) -> Result<Box<dyn SandboxInstance>> {
+        let repo_full_name = target.repo_full_name.as_str();
+        let branch = target.branch.as_str();
         let temp_dir = tempfile::tempdir().map_err(|e| {
             AppError::Sandbox(format!("Failed to allocate temporary directory: {e}"))
         })?;
@@ -205,6 +206,12 @@ impl SandboxDriver for LocalSandboxDriver {
         if !clone_cmd.status.success() {
             let stderr = String::from_utf8_lossy(&clone_cmd.stderr);
             return Err(AppError::Sandbox(format!("git clone failed: {stderr}")));
+        }
+
+        // Bind to the resolved PR head revision while the clone remote still
+        // carries credentials for the fetch-back; origin is sanitized below.
+        if let Some(sha) = &target.sha {
+            crate::sandbox::traits::bind_checkout_to_revision(&work_path, sha, &[])?;
         }
 
         // CRITICAL SECURITY FIX: Sanitize origin remote URL immediately so that the token
