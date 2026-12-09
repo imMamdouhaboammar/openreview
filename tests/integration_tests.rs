@@ -1517,3 +1517,156 @@ fn invalid_review_admission_configuration_fails_before_startup() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(key));
     }
 }
+
+/// Recording GitHub test server for issue #51: counts POSTs to the PR
+/// comments endpoint and answers with the queued status lines in order
+/// (the last status repeats once the queue is exhausted).
+async fn recording_github_server(
+    statuses: Vec<&'static str>,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = posts.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            // Read one full HTTP request: headers, then Content-Length body bytes.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                    break pos;
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 0,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if header_end == 0 {
+                continue;
+            }
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).to_string();
+            assert!(
+                request.starts_with("POST /repos/owner/repo/issues/1/comments HTTP/1.1"),
+                "unexpected request: {request}"
+            );
+            let index = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = statuses[index.min(statuses.len() - 1)];
+            let body = "{}";
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}"), posts, server)
+}
+
+fn two_reply_response() -> LlmResponse {
+    LlmResponse {
+        content: None,
+        tool_calls: vec![
+            ToolCall {
+                id: "call_reply_1".to_string(),
+                name: "reply".to_string(),
+                arguments: json!({"body": "First review report"}),
+                thought_signature: None,
+            },
+            ToolCall {
+                id: "call_reply_2".to_string(),
+                name: "reply".to_string(),
+                arguments: json!({"body": "Duplicate review report"}),
+                thought_signature: None,
+            },
+        ],
+        input_tokens: 100,
+        output_tokens: 50,
+    }
+}
+
+#[tokio::test]
+async fn review_batch_stops_after_first_successful_reply() {
+    let (base_url, posts, _server) = recording_github_server(vec!["201 Created"]).await;
+    let github =
+        openreview::github::client::GitHubClient::with_base_url("test-token".into(), base_url)
+            .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = LocalSandbox::new(temp, "owner/repo".into(), String::new());
+    let mock_llm = MockLlm::new(vec![two_reply_response()]);
+
+    let runner = AgentRunner::new(
+        &sandbox,
+        Some(&github),
+        &mock_llm,
+        "owner/repo",
+        1,
+        WorkflowMode::Review,
+        false,
+        &[],
+        None,
+    );
+
+    let result = runner.run(vec![]).await.unwrap();
+    assert!(result.success);
+    assert_eq!(result.replies_posted, 1);
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a Review batch must post exactly one report, not one per reply call"
+    );
+}
+
+#[tokio::test]
+async fn review_batch_failed_first_reply_falls_through_to_second() {
+    let (base_url, posts, _server) =
+        recording_github_server(vec!["500 Internal Server Error", "201 Created"]).await;
+    let github =
+        openreview::github::client::GitHubClient::with_base_url("test-token".into(), base_url)
+            .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = LocalSandbox::new(temp, "owner/repo".into(), String::new());
+    let mock_llm = MockLlm::new(vec![two_reply_response()]);
+
+    let runner = AgentRunner::new(
+        &sandbox,
+        Some(&github),
+        &mock_llm,
+        "owner/repo",
+        1,
+        WorkflowMode::Review,
+        false,
+        &[],
+        None,
+    );
+
+    let result = runner.run(vec![]).await.unwrap();
+    assert!(result.success);
+    assert_eq!(result.replies_posted, 1);
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a failed first reply must not block the second reply in the batch"
+    );
+}

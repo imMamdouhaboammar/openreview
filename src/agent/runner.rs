@@ -223,6 +223,11 @@ impl<'a> AgentRunner<'a> {
                         .await;
                     let truncated = truncate_tool_output(tool_result_str);
                     messages.push(ChatMessage::tool_result(call.id, truncated));
+                    // A delivered Review is terminal: later calls in this batch
+                    // must not publish a duplicate report or waste budget.
+                    if self.mode == WorkflowMode::Review && replies_count > 0 {
+                        break;
+                    }
                 }
 
                 // A published Review is a terminal action. Asking the model
@@ -398,6 +403,10 @@ impl<'a> AgentRunner<'a> {
                 let body = call.arguments["body"].as_str().unwrap_or_default();
                 if body.trim().is_empty() {
                     return "Cannot post an empty review report".into();
+                }
+                if self.mode == WorkflowMode::Review && *replies_count > 0 {
+                    // One-shot guard: a Review delivers exactly one report.
+                    return "Review report already delivered; duplicate reply suppressed".into();
                 }
                 let mut formatted = body.to_string();
                 if !formatted.contains("Powered by [OpenReview]") {
