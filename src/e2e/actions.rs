@@ -35,7 +35,8 @@ pub enum E2eAction {
     Check { locator: Locator, checked: bool },
     /// Select an option in a dropdown.
     Select { locator: Locator, value: String },
-    /// Assert that the current URL matches an expected path or regex pattern (Fixes #1514).
+    /// Assert that the current URL matches an expected literal path exactly, or a
+    /// regex pattern when the expected value is prefixed with `regex:` (Fixes #1514).
     AssertUrl { expected_pattern: String },
     /// Assert that an HTTP status code matches.
     AssertStatusCode { expected_status: u16 },
@@ -94,17 +95,94 @@ impl ActionEngine {
     }
 
     /// Validate URL assertion against the actual active URL.
+    ///
+    /// Matching modes:
+    /// - `regex:<pattern>`: the pattern is compiled as a regex and matched against the
+    ///   normalized path of the current URL; an invalid pattern fails with a clear error.
+    /// - Otherwise the expected value is a literal path (or full URL) that must equal
+    ///   the current URL's normalized path exactly. The query string is compared only
+    ///   when the expected value itself contains one (query matching is opt-in).
+    ///
+    /// Empty patterns are rejected instead of silently matching every URL.
     pub fn verify_url_assertion(&self, current_url: &str, expected_pattern: &str) -> Result<()> {
-        if current_url == expected_pattern
-            || current_url.ends_with(expected_pattern)
-            || current_url.contains(expected_pattern)
+        let expected = expected_pattern.trim();
+        if expected.is_empty() {
+            return Err(AppError::Workflow(
+                "URL assertion failed: expected pattern must not be empty".to_string(),
+            ));
+        }
+        let fail = || {
+            AppError::Workflow(format!(
+                "URL assertion failed: current URL '{current_url}' does not match expected pattern '{expected_pattern}'"
+            ))
+        };
+        if let Some(pattern) = expected.strip_prefix("regex:") {
+            if pattern.is_empty() {
+                return Err(AppError::Workflow(
+                    "URL assertion failed: regex pattern must not be empty".to_string(),
+                ));
+            }
+            let regex = regex::Regex::new(pattern).map_err(|e| {
+                AppError::Workflow(format!("Invalid URL regex pattern '{pattern}': {e}"))
+            })?;
+            let (_, path, _) = split_url(current_url);
+            return if regex.is_match(&normalize_path(&path)) {
+                Ok(())
+            } else {
+                Err(fail())
+            };
+        }
+        let (expected_origin, expected_path, expected_query) = split_url(expected);
+        let (current_origin, current_path, current_query) = split_url(current_url);
+        let origin_matches = expected_origin.is_empty() || expected_origin == current_origin;
+        // Query matching is opt-in: only compare when the expected value carries a query.
+        let query_matches = expected_query.is_none() || expected_query == current_query;
+        if origin_matches
+            && query_matches
+            && normalize_path(&expected_path) == normalize_path(&current_path)
         {
             Ok(())
         } else {
-            Err(AppError::Workflow(format!(
-                "URL assertion failed: current URL '{current_url}' does not match expected pattern '{expected_pattern}'"
-            )))
+            Err(fail())
         }
+    }
+}
+
+/// Split a URL or bare path into (origin, path, query), dropping any fragment.
+/// The origin is `scheme://authority` and is empty for bare paths.
+fn split_url(url: &str) -> (String, String, Option<String>) {
+    let without_fragment = url.split('#').next().unwrap_or("");
+    let (head, query) = match without_fragment.split_once('?') {
+        Some((head, query)) => (head, Some(query.to_string())),
+        None => (without_fragment, None),
+    };
+    if let Some((scheme, rest)) = head.split_once("://") {
+        match rest.find('/') {
+            Some(idx) => (
+                format!("{scheme}://{}", &rest[..idx]),
+                rest[idx..].to_string(),
+                query,
+            ),
+            None => (head.to_string(), "/".to_string(), query),
+        }
+    } else {
+        (String::new(), head.to_string(), query)
+    }
+}
+
+/// Normalize a path for exact comparison: force a leading slash and drop trailing
+/// slashes, keeping the root path as `/`.
+fn normalize_path(path: &str) -> String {
+    let with_slash = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let trimmed = with_slash.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -144,6 +222,122 @@ mod tests {
         assert!(
             engine
                 .verify_url_assertion("https://app.example.com/dashboard", "/settings/billing")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_rejects_longer_path_with_same_prefix() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/settings/billing-old",
+                    "/settings/billing"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_rejects_match_inside_query_value() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/search?q=/settings/billing",
+                    "/settings/billing"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_ignores_query_unless_expected_includes_one() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/settings/billing?tab=2",
+                    "/settings/billing"
+                )
+                .is_ok()
+        );
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/search?q=billing",
+                    "/search?q=billing"
+                )
+                .is_ok()
+        );
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/search?q=other",
+                    "/search?q=billing"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_normalizes_trailing_slash() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/settings/billing/",
+                    "/settings/billing"
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_regex_matches_dynamic_route() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/settings/42",
+                    r"regex:/settings/\d+$"
+                )
+                .is_ok()
+        );
+        assert!(
+            engine
+                .verify_url_assertion(
+                    "https://app.example.com/settings/abc",
+                    r"regex:/settings/\d+$"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_invalid_regex_fails_clearly() {
+        let engine = ActionEngine::new();
+        let err = engine
+            .verify_url_assertion("https://app.example.com/settings/42", "regex:/settings/([")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid URL regex"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_url_assertion_rejects_empty_pattern() {
+        let engine = ActionEngine::new();
+        assert!(
+            engine
+                .verify_url_assertion("https://app.example.com/settings/billing", "")
+                .is_err()
+        );
+        assert!(
+            engine
+                .verify_url_assertion("https://app.example.com/settings/billing", "regex:")
                 .is_err()
         );
     }
