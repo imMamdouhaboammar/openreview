@@ -165,30 +165,30 @@ deep-digger hypothesis cases/cache-corruption --claim "Cache key collision due t
 deep-digger hypothesis cases/cache-corruption --claim "Eviction race during concurrent write bursts" --test "Concurrent thread hammer test"
 
 # 3. Attach verifiable evidence artifacts
-deep-digger evidence cases/cache-corruption --hypothesis H1 --kind observation --effect supports --note "Failing trace logs show collision" --source logs/failing-trace.log
+deep-digger evidence cases/cache-corruption --hypothesis H-1 --kind observation --effect supports --note "Failing trace logs show collision"  # add --source <existing-file> to hash an artifact
 
 # 4. Ingest OpenTelemetry, HAR, or JSON traces
-deep-digger trace cases/cache-corruption --hypothesis H1 --file traces/otel-span.json
+deep-digger trace cases/cache-corruption --hypothesis H-1 --file traces/otel-span.json
 
 # 5. Link causal relations into a directed acyclic graph (DAG)
-deep-digger link cases/cache-corruption --parent H1 --child H2 --relation causes
+deep-digger link cases/cache-corruption --parent H-1 --child H-2 --relation causes
 
 # 6. Evaluate empirical flakiness and measure P(FAIL)
-deep-digger flake cases/cache-corruption --hypothesis H1 \
+deep-digger flake cases/cache-corruption --hypothesis H-1 \
   --repeats 10 --allow-exec \
   -- npm test -- tests/cache.test.ts
 
 # 7. Record controlled experiments (requires explicit --allow-exec)
-deep-digger experiment cases/cache-corruption --hypothesis H1 --phase baseline \
+deep-digger experiment cases/cache-corruption --hypothesis H-1 --phase baseline \
   --allow-exec --repeats 2 \
   -- npm test -- tests/cache.test.ts
 
-deep-digger experiment cases/cache-corruption --hypothesis H1 --phase intervention \
+deep-digger experiment cases/cache-corruption --hypothesis H-1 --phase intervention \
   --allow-exec --repeats 2 \
   -- npm test -- tests/cache.test.ts
 
 # 8. Automated git bisect recorded into evidence ledger
-deep-digger bisect cases/cache-corruption --hypothesis H1 \
+deep-digger bisect cases/cache-corruption --hypothesis H-1 \
   --good v1.2.0 --bad v1.3.0 \
   --allow-exec \
   -- npm test -- tests/cache.test.ts

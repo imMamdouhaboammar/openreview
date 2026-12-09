@@ -24,23 +24,23 @@ Usage:
 
 Commands:
   init <folder>                 Initialize a new investigation case ledger
-  hypothesis <folder> add ...   Register a falsifiable causal hypothesis
-  evidence <folder> add ...     Register tamper-evident artifact evidence
-  experiment <folder> add ...   Record controlled test receipts (baseline, intervention, reversal, control)
+  hypothesis <folder> --claim <c> --test <t>  Register a falsifiable causal hypothesis
+  evidence <folder> --hypothesis <id> --kind <k> --effect <e> --note <n>  Register tamper-evident artifact evidence
+  experiment <folder> --hypothesis <id> --phase <p> --allow-exec -- <cmd>  Record controlled test receipts (baseline, intervention, reversal, control)
   trace <folder> --file <f> ... Ingest OpenTelemetry, HAR, or JSON trace into evidence ledger
   link <folder> --parent <p>    Model directed causal relationships (DAG) with cycle prevention
-  flake <folder> --oracle <cmd> Statistical repetition oracle to compute empirical P(FAIL)
-  bisect <folder> --oracle ...  Automated git bisect runner recorded into evidence ledger
+  flake <folder> --hypothesis <id> --allow-exec -- <cmd>  Statistical repetition oracle to compute empirical P(FAIL)
+  bisect <folder> --hypothesis <id> --good <ref> --bad <ref> --allow-exec -- <cmd>  Automated git bisect runner recorded into evidence ledger
   repro <folder> --template ... Generate isolated test harness fixture (python, node, bash)
-  minimize <input> --oracle ... Delta-debugging minimizer for failing inputs (lines or tokens)
+  minimize --input <f> --output <f> --allow-exec -- <cmd>  Delta-debugging minimizer for failing inputs (lines or tokens)
   report <folder> [--html <f>]  Generate causal claim ladder report (text, json, or html)
   view <folder> [--no-color]    Render interactive ANSI terminal dashboard for case ledger
   doctor                        Verify environment dependencies (Python, Cargo, Bun)
   version                       Show current version
 
 Examples:
-  deep-digger init cases/auth-bug
-  deep-digger hypothesis cases/auth-bug add H-token-expiry "Token expires prematurely on leap seconds"
+  deep-digger init cases/auth-bug --title "Auth token bug" --symptom "Session expires early"
+  deep-digger hypothesis cases/auth-bug --claim "Token expires prematurely on leap seconds" --test "Leap-second expiry test"
   deep-digger view cases/auth-bug
   deep-digger report cases/auth-bug --html cases/auth-bug/report.html
   deep-digger doctor

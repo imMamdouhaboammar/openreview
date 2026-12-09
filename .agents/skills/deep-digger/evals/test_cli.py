@@ -196,6 +196,33 @@ class CliTests(unittest.TestCase):
         rc_cycle, _ = invoke("link", str(self.case), "--parent", h2, "--child", h1, "--relation", "causes")
         self.assertEqual(2, rc_cycle)
 
+    def test_documented_example_sequence_runs_with_returned_ids(self):
+        # Smoke test for the README/banner examples (issue #57): the documented
+        # init/hypothesis/evidence/link sequence must run against the real parser
+        # using the IDs the CLI actually returns (H-1, H-2, ...).
+        case = self.root / "documented"
+        self.assertEqual(0, invoke("init", str(case), "--title", "Cache corruption",
+                                    "--symptom", "Intermittent data loss")[0])
+        _, out1 = invoke("hypothesis", str(case), "--claim", "Cache key collision",
+                         "--test", "Key hashing collision test")
+        _, out2 = invoke("hypothesis", str(case), "--claim", "Eviction race",
+                         "--test", "Concurrent thread hammer test")
+        h1, h2 = json.loads(out1)["id"], json.loads(out2)["id"]
+        self.assertEqual(("H-1", "H-2"), (h1, h2))
+        rc, _ = invoke("evidence", str(case), "--hypothesis", h1, "--kind", "observation",
+                       "--effect", "supports", "--note", "Failing trace logs show collision")
+        self.assertEqual(0, rc)
+        rc, _ = invoke("link", str(case), "--parent", h1, "--child", h2, "--relation", "causes")
+        self.assertEqual(0, rc)
+        skill_root = Path(__file__).resolve().parents[1]
+        for doc in (skill_root / "README.md", skill_root / "bin" / "cli.js"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("--hypothesis H1", text, doc.name)
+            self.assertNotIn("--parent H1", text, doc.name)
+            self.assertNotIn(" add ...", text, doc.name)
+            self.assertNotIn("--oracle", text, doc.name)
+        self.assertIn("--hypothesis H-1", (skill_root / "README.md").read_text(encoding="utf-8"))
+
     def test_flake_analysis_calculates_failure_rate(self):
         _, out = invoke("hypothesis", str(self.case), "--claim", "timing race", "--test", "stress test")
         hid = json.loads(out)["id"]
