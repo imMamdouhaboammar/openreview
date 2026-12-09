@@ -44,7 +44,13 @@ class TestOpenReviewSkillEvals(unittest.TestCase):
             self.assertEqual(data["bot_username"], "openreview")
             self.assertEqual(data["sandbox"]["driver"], "docker")
             self.assertEqual(data["llm"]["provider"], "anthropic")
-            self.assertLessEqual(data["llm"]["max_steps"], 20)
+            self.assertEqual(data["llm"]["model"], "claude-3-7-sonnet-20250219")
+            # Generated config must contain only fields the runtime loads;
+            # anything else is rejected at startup instead of ignored.
+            self.assertLessEqual(set(data), {"version", "bot_username", "server", "sandbox", "llm"})
+            self.assertLessEqual(set(data["server"]), {"host", "port"})
+            self.assertLessEqual(set(data["sandbox"]), {"driver"})
+            self.assertLessEqual(set(data["llm"]), {"provider", "model"})
 
     def test_eval_cap_03_verifier_passes_on_valid_setup(self):
         """CAP-03: Verify verify_openreview.py passes on valid configuration."""

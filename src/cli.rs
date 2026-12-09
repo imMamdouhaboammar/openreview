@@ -4,6 +4,11 @@ use clap::{Parser, Subcommand};
 #[command(name = "openreview")]
 #[command(about = "High-performance self-hosted AI code review bot and microservice in Rust", long_about = None)]
 pub struct Cli {
+    /// Path to openreview.config.json (overrides OPENREVIEW_CONFIG and the
+    /// default ./openreview.config.json and /etc/openreview/ locations)
+    #[arg(long, global = true)]
+    pub config: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -158,6 +163,17 @@ mod tests {
                 subcommand: E2eSubcommands::FindErrors { depth: 5, .. }
             }
         ));
+    }
+
+    #[test]
+    fn global_config_flag_parses_before_subcommand() {
+        let args =
+            Cli::try_parse_from(["openreview", "--config", "cfg.json", "verify-config"]).unwrap();
+        assert_eq!(
+            args.config.as_deref(),
+            Some(std::path::Path::new("cfg.json"))
+        );
+        assert!(matches!(args.command, Commands::VerifyConfig));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use crate::error::{AppError, Result};
 use crate::jobs::ReviewQuotaLimits;
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::env;
+use std::path::{Path, PathBuf};
 
 // This structure holds installation private keys, webhook HMAC material, and
 // provider credentials; never derive Debug and accidentally log the secrets.
@@ -39,6 +41,102 @@ pub struct Config {
     pub port: u16,
 }
 
+/// Runtime-effective subset of `openreview.config.json` (see
+/// `skills/openreview/references/config-schema.md`). Unknown fields are
+/// rejected instead of silently ignored, and credentials are never read
+/// from this file: they stay environment-only.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    version: Option<String>,
+    bot_username: Option<String>,
+    server: Option<FileServer>,
+    sandbox: Option<FileSandbox>,
+    llm: Option<FileLlm>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileServer {
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSandbox {
+    driver: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLlm {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+impl FileConfig {
+    fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            AppError::Config(format!("Cannot read config file {}: {err}", path.display()))
+        })?;
+        let config: Self = serde_json::from_str(&raw).map_err(|err| {
+            AppError::Config(format!(
+                "Invalid config file {}: {err}. Only runtime-supported fields are accepted; credentials belong in environment variables",
+                path.display()
+            ))
+        })?;
+        config.validate(path)?;
+        Ok(config)
+    }
+
+    fn validate(&self, path: &Path) -> Result<()> {
+        let reject = |message: String| AppError::Config(format!("{}: {message}", path.display()));
+        if let Some(version) = &self.version
+            && version != "1.0.0"
+        {
+            return Err(reject(format!(
+                "unsupported config version '{version}' (expected '1.0.0')"
+            )));
+        }
+        if let Some(bot_username) = &self.bot_username
+            && bot_username.trim().is_empty()
+        {
+            return Err(reject("bot_username must not be empty".into()));
+        }
+        if let Some(server) = &self.server
+            && server.port == Some(0)
+        {
+            return Err(reject("server.port must be between 1 and 65535".into()));
+        }
+        if let Some(driver) = self.sandbox.as_ref().and_then(|s| s.driver.as_ref())
+            && !matches!(driver.to_lowercase().as_str(), "docker" | "local")
+        {
+            return Err(reject(format!(
+                "sandbox.driver '{driver}' is unsupported (expected 'docker' or 'local')"
+            )));
+        }
+        if let Some(provider) = self.llm.as_ref().and_then(|l| l.provider.as_ref())
+            && !matches!(
+                provider.to_lowercase().as_str(),
+                "anthropic"
+                    | "openai"
+                    | "openrouter"
+                    | "opencode"
+                    | "opencode_go"
+                    | "opencode_custom"
+                    | "gemini"
+                    | "ollama"
+            )
+        {
+            return Err(reject(format!(
+                "llm.provider '{provider}' is unsupported; see validate_llm_credentials for the supported list"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn read_review_quota(name: &str, default: usize) -> Result<usize> {
     let value = match env::var(name) {
         Ok(raw) => raw.parse::<usize>().map_err(|_| {
@@ -59,6 +157,39 @@ fn read_review_quota(name: &str, default: usize) -> Result<usize> {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_with_file(None)
+    }
+
+    /// Load configuration with precedence: environment variable > JSON
+    /// config file > built-in default. The file is located via the explicit
+    /// path, else `OPENREVIEW_CONFIG`, else `./openreview.config.json`,
+    /// else the Compose-mounted `/etc/openreview/openreview.config.json`.
+    pub fn from_env_with_file(explicit_path: Option<&Path>) -> Result<Self> {
+        let file = Self::resolve_file_config(explicit_path)?;
+        Self::from_env_and_file(file.as_ref())
+    }
+
+    fn resolve_file_config(explicit_path: Option<&Path>) -> Result<Option<FileConfig>> {
+        if let Some(path) = explicit_path {
+            return Ok(Some(FileConfig::load(path)?));
+        }
+        if let Ok(path) = env::var("OPENREVIEW_CONFIG")
+            && !path.trim().is_empty()
+        {
+            return Ok(Some(FileConfig::load(Path::new(&path))?));
+        }
+        for candidate in [
+            PathBuf::from("openreview.config.json"),
+            PathBuf::from("/etc/openreview/openreview.config.json"),
+        ] {
+            if candidate.exists() {
+                return Ok(Some(FileConfig::load(&candidate)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn from_env_and_file(file: Option<&FileConfig>) -> Result<Self> {
         let github_app_id = env::var("GITHUB_APP_ID").unwrap_or_default();
         let github_app_private_key = env::var("GITHUB_APP_PRIVATE_KEY")
             .map(|k| k.replace("\\n", "\n"))
@@ -123,7 +254,10 @@ impl Config {
             repo_per_day: read_review_quota("REVIEW_REPO_DAILY_LIMIT", 10)?,
             installation_per_day: read_review_quota("REVIEW_INSTALLATION_DAILY_LIMIT", 30)?,
         };
-        let bot_username = env::var("BOT_USERNAME").unwrap_or_else(|_| "openreview".to_string());
+        let bot_username = env::var("BOT_USERNAME").unwrap_or_else(|_| {
+            file.and_then(|f| f.bot_username.clone())
+                .unwrap_or_else(|| "openreview".to_string())
+        });
         let e2e_preview_config = env::var("E2E_ALLOWED_PREVIEWS").unwrap_or_default();
         let e2e_probe_policy = crate::e2e::probe::E2eProbePolicy::from_json(
             if e2e_preview_config.trim().is_empty() {
@@ -134,17 +268,30 @@ impl Config {
         )?;
 
         let llm_provider = env::var("LLM_PROVIDER")
-            .unwrap_or_else(|_| "anthropic".to_string())
+            .unwrap_or_else(|_| {
+                file.and_then(|f| f.llm.as_ref())
+                    .and_then(|llm| llm.provider.clone())
+                    .unwrap_or_else(|| "anthropic".to_string())
+            })
             .to_lowercase();
 
-        let model_name = env::var("LLM_MODEL").unwrap_or_else(|_| match llm_provider.as_str() {
-            "openai" => "gpt-4o".to_string(),
-            "gemini" => "gemini-2.5-flash".to_string(),
-            "ollama" => "deepseek-r1:latest".to_string(),
-            // Aggregators have no single safe default model; require an exact
-            // identifier from the customer's own account / subscription.
-            "openrouter" | "opencode" | "opencode_go" | "opencode_custom" => String::new(),
-            _ => "claude-3-7-sonnet-20250219".to_string(),
+        let model_name = env::var("LLM_MODEL").unwrap_or_else(|_| {
+            if let Some(model) = file
+                .and_then(|f| f.llm.as_ref())
+                .and_then(|llm| llm.model.clone())
+                .filter(|model| !model.trim().is_empty())
+            {
+                return model;
+            }
+            match llm_provider.as_str() {
+                "openai" => "gpt-4o".to_string(),
+                "gemini" => "gemini-2.5-flash".to_string(),
+                "ollama" => "deepseek-r1:latest".to_string(),
+                // Aggregators have no single safe default model; require an exact
+                // identifier from the customer's own account / subscription.
+                "openrouter" | "opencode" | "opencode_go" | "opencode_custom" => String::new(),
+                _ => "claude-3-7-sonnet-20250219".to_string(),
+            }
         });
 
         let anthropic_api_key = env::var("ANTHROPIC_API_KEY").ok();
@@ -166,7 +313,11 @@ impl Config {
             .filter(|v| !v.trim().is_empty());
 
         let sandbox_driver = env::var("SANDBOX_DRIVER")
-            .unwrap_or_else(|_| "docker".to_string())
+            .unwrap_or_else(|_| {
+                file.and_then(|f| f.sandbox.as_ref())
+                    .and_then(|sandbox| sandbox.driver.clone())
+                    .unwrap_or_else(|| "docker".to_string())
+            })
             .to_lowercase();
         let job_api_token = env::var("JOB_API_TOKEN")
             .ok()
@@ -205,11 +356,16 @@ impl Config {
         let sandbox_workspace_dir = env::var("SANDBOX_WORKSPACE_DIR")
             .unwrap_or_else(|_| "/srv/openreview/workspaces".into());
 
-        let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+        let host = env::var("HOST").unwrap_or_else(|_| {
+            file.and_then(|f| f.server.as_ref())
+                .and_then(|server| server.host.clone())
+                .unwrap_or_else(|| "0.0.0.0".to_string())
+        });
 
         let port = env::var("PORT")
             .ok()
             .and_then(|p| p.parse::<u16>().ok())
+            .or_else(|| file.and_then(|f| f.server.as_ref()).and_then(|s| s.port))
             .unwrap_or(3000);
 
         Ok(Self {
@@ -397,5 +553,111 @@ impl Config {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, FileConfig};
+    use std::io::Write;
+
+    fn write_config(body: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file
+    }
+
+    const VALID_JSON: &str = r#"{
+        "version": "1.0.0",
+        "bot_username": "jsonbot",
+        "server": { "host": "127.0.0.1", "port": 4567 },
+        "sandbox": { "driver": "local" },
+        "llm": { "provider": "openai", "model": "json-model-1" }
+    }"#;
+
+    #[test]
+    fn file_config_loads_supported_fields() {
+        let file = write_config(VALID_JSON);
+        let loaded = FileConfig::load(file.path()).unwrap();
+        assert_eq!(loaded.bot_username.as_deref(), Some("jsonbot"));
+        assert_eq!(loaded.llm.unwrap().model.as_deref(), Some("json-model-1"));
+    }
+
+    #[test]
+    fn file_config_rejects_unsupported_fields_instead_of_ignoring_them() {
+        let file = write_config(r#"{"llm": {"provider": "openai", "max_steps": 20}}"#);
+        let err = FileConfig::load(file.path()).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn file_config_rejects_credentials() {
+        let file = write_config(r#"{"anthropic_api_key": "sk-secret"}"#);
+        assert!(FileConfig::load(file.path()).is_err());
+    }
+
+    #[test]
+    fn file_config_rejects_invalid_values() {
+        let bad_driver = write_config(r#"{"sandbox": {"driver": "rootful"}}"#);
+        assert!(FileConfig::load(bad_driver.path()).is_err());
+        let bad_port = write_config(r#"{"server": {"port": 0}}"#);
+        assert!(FileConfig::load(bad_port.path()).is_err());
+        let bad_version = write_config(r#"{"version": "9.9.9"}"#);
+        assert!(FileConfig::load(bad_version.path()).is_err());
+        let bad_provider = write_config(r#"{"llm": {"provider": "bogus"}}"#);
+        assert!(FileConfig::load(bad_provider.path()).is_err());
+    }
+
+    #[test]
+    fn json_config_affects_runtime_and_env_takes_precedence() {
+        // SAFETY: this is the only test that mutates these variables, and no
+        // other test in this crate builds a Config from the environment.
+        let keys = [
+            "BOT_USERNAME",
+            "LLM_PROVIDER",
+            "LLM_MODEL",
+            "SANDBOX_DRIVER",
+            "HOST",
+            "PORT",
+            "OPENREVIEW_CONFIG",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for key in keys {
+            unsafe { std::env::remove_var(key) };
+        }
+        let file = write_config(VALID_JSON);
+
+        let config = Config::from_env_with_file(Some(file.path())).unwrap();
+        assert_eq!(config.bot_username, "jsonbot");
+        assert_eq!(config.llm_provider, "openai");
+        assert_eq!(config.model_name, "json-model-1");
+        assert_eq!(config.sandbox_driver, "local");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 4567);
+
+        unsafe { std::env::set_var("BOT_USERNAME", "envbot") };
+        let config = Config::from_env_with_file(Some(file.path())).unwrap();
+        assert_eq!(config.bot_username, "envbot");
+        assert_eq!(config.llm_provider, "openai");
+
+        for (key, value) in saved {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_explicit_config_file_is_an_error() {
+        assert!(
+            Config::from_env_with_file(Some(std::path::Path::new(
+                "/nonexistent/openreview.config.json"
+            )))
+            .is_err()
+        );
     }
 }

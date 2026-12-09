@@ -33,15 +33,37 @@ class OpenReviewVerifier:
                 if req not in data:
                     self.violations.append(f"openreview.config.json missing required top-level property: '{req}'")
 
+            # The runtime rejects fields it does not read; flag them here so
+            # a config never silently promises an effect it cannot have.
+            supported = {
+                "version": None,
+                "bot_username": None,
+                "server": {"host", "port"},
+                "sandbox": {"driver"},
+                "llm": {"provider", "model"},
+            }
+            for key, value in data.items():
+                if key not in supported:
+                    self.violations.append(f"Unsupported configuration field '{key}' in openreview.config.json: the runtime does not read it and rejects the file at startup. Remove it or set it via environment variables (see references/config-schema.md).")
+                elif isinstance(value, dict) and supported[key] is not None:
+                    for sub in value:
+                        if sub not in supported[key]:
+                            self.violations.append(f"Unsupported configuration field '{key}.{sub}' in openreview.config.json: the runtime does not read it and rejects the file at startup. Remove it or set it via environment variables (see references/config-schema.md).")
+
+            # Check server port bounds
+            port = data.get("server", {}).get("port")
+            if port is not None and (not isinstance(port, int) or not 1 <= port <= 65535):
+                self.violations.append(f"Invalid server.port '{port}'. Must be an integer between 1 and 65535.")
+
             # Check sandbox driver
             driver = data.get("sandbox", {}).get("driver")
             if driver not in ["local", "docker"]:
                 self.violations.append(f"Invalid sandbox driver '{driver}'. Must be 'local' or 'docker'.")
 
-            # Check LLM provider
+            # Check LLM provider (must match the runtime's supported list)
             provider = data.get("llm", {}).get("provider")
-            if provider not in ["anthropic", "openai", "gemini", "ollama"]:
-                self.violations.append(f"Invalid LLM provider '{provider}'. Must be 'anthropic', 'openai', 'gemini', or 'ollama'.")
+            if provider not in ["anthropic", "openai", "openrouter", "opencode", "opencode_go", "opencode_custom", "gemini", "ollama"]:
+                self.violations.append(f"Invalid LLM provider '{provider}'. Must be one of the providers supported by the runtime (see references/config-schema.md).")
 
             # Check ReAct bounds
             max_steps = data.get("llm", {}).get("max_steps", 20)

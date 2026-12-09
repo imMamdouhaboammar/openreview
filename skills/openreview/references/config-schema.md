@@ -4,6 +4,30 @@ This document defines the schema, default values, and operational semantics for 
 
 ---
 
+## Runtime Contract
+
+The native engine loads this file at startup (`Config::from_env_with_file`).
+It is **not** planning data: every field below has an observable runtime
+effect, and the loader **rejects any field it does not read** instead of
+silently ignoring it.
+
+- **Location** (first match wins): `--config <path>` CLI flag →
+  `OPENREVIEW_CONFIG` environment variable → `./openreview.config.json` →
+  `/etc/openreview/openreview.config.json` (the path the bundled Compose
+  asset mounts read-only).
+- **Precedence**: environment variable > JSON file > built-in default.
+- **Credentials are environment-only.** GitHub App keys, webhook secrets,
+  and LLM API keys are never read from this file; a credential field in the
+  JSON is an unknown field and is rejected.
+- **Field mapping**: `bot_username` → `BOT_USERNAME`, `server.host` →
+  `HOST`, `server.port` → `PORT`, `sandbox.driver` → `SANDBOX_DRIVER`,
+  `llm.provider` → `LLM_PROVIDER`, `llm.model` → `LLM_MODEL`.
+- Settings that have no JSON field (quotas, allowlists, ReAct loop fences,
+  job limits) are environment-only; see the `.env.example` specification
+  below and `src/config.rs`.
+
+---
+
 ## JSON Schema Definition
 
 ```json
@@ -11,7 +35,6 @@ This document defines the schema, default values, and operational semantics for 
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "OpenReviewConfig",
   "type": "object",
-  "required": ["version", "bot_username", "server", "sandbox", "llm"],
   "properties": {
     "version": {
       "type": "string",
@@ -24,94 +47,36 @@ This document defines the schema, default values, and operational semantics for 
     },
     "server": {
       "type": "object",
-      "required": ["host", "port"],
+      "additionalProperties": false,
       "properties": {
         "host": { "type": "string", "default": "0.0.0.0" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 3000 },
-        "webhook_path": { "type": "string", "default": "/api/webhooks/github" },
-        "health_path": { "type": "string", "default": "/health" },
-        "metrics_path": { "type": "string", "default": "/metrics" }
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 3000 }
       }
     },
     "sandbox": {
       "type": "object",
-      "required": ["driver"],
+      "additionalProperties": false,
       "properties": {
         "driver": {
           "type": "string",
           "enum": ["local", "docker"],
           "default": "docker",
           "description": "Sandbox isolation driver: 'docker' uses isolated OCI containers; 'local' runs in temporary subprocess directories."
-        },
-        "docker_image": {
-          "type": "string",
-          "default": "ghcr.io/immamdouhaboammar/openreview-sandbox:latest",
-          "description": "Base OCI container image containing compilers, runtimes, and linters."
-        },
-        "timeout_seconds": {
-          "type": "integer",
-          "minimum": 10,
-          "maximum": 600,
-          "default": 180
-        },
-        "memory_limit_mb": {
-          "type": "integer",
-          "minimum": 256,
-          "maximum": 8192,
-          "default": 2048
-        },
-        "cpu_limit": {
-          "type": "number",
-          "minimum": 0.5,
-          "maximum": 8.0,
-          "default": 2.0
         }
       }
     },
     "llm": {
       "type": "object",
-      "required": ["provider", "model"],
+      "additionalProperties": false,
       "properties": {
         "provider": {
           "type": "string",
-          "enum": ["anthropic", "openai", "gemini", "ollama"],
+          "enum": ["anthropic", "openai", "openrouter", "opencode", "opencode_go", "opencode_custom", "gemini", "ollama"],
           "default": "anthropic"
         },
         "model": {
           "type": "string",
           "default": "claude-3-7-sonnet-20250219"
-        },
-        "max_steps": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 50,
-          "default": 20
-        },
-        "max_tokens": {
-          "type": "integer",
-          "minimum": 1000,
-          "maximum": 500000,
-          "default": 200000
-        },
-        "temperature": {
-          "type": "number",
-          "minimum": 0.0,
-          "maximum": 1.0,
-          "default": 0.2
-        }
-      }
-    },
-    "review_rules": {
-      "type": "object",
-      "properties": {
-        "auto_review_on_pr_opened": { "type": "boolean", "default": false },
-        "require_bot_mention": { "type": "boolean", "default": true },
-        "reaction_approval_triggers_push": { "type": "boolean", "default": true },
-        "ignore_draft_prs": { "type": "boolean", "default": true },
-        "ignored_paths": {
-          "type": "array",
-          "items": { "type": "string" },
-          "default": ["dist/**", "build/**", "node_modules/**", "target/**", "*.lock", "*.min.js"]
         }
       }
     }
@@ -142,7 +107,8 @@ GITHUB_APP_INSTALLATION_ID=98765432
 
 # =================================================================
 # LLM Provider Configuration
-# Choose: anthropic | openai | gemini | ollama
+# Choose: anthropic | openai | openrouter | opencode | opencode_go |
+#         opencode_custom | gemini | ollama
 # =================================================================
 LLM_PROVIDER=anthropic
 LLM_MODEL=claude-3-7-sonnet-20250219

@@ -70,7 +70,7 @@ $$\text{PR Mention / Event} \xrightarrow{\text{HMAC-SHA256 Ingress}} \text{Isola
 
 ### Step 5: Generate & Verify Configuration
 - **Freedom**: Low
-- **Action**: Emit `openreview.config.json` adhering to the official JSON schema. Run deterministic verification:
+- **Action**: Emit `openreview.config.json` adhering to the official JSON schema. The runtime loads this file at startup (flag `--config`, `OPENREVIEW_CONFIG`, `./openreview.config.json`, or the Compose-mounted `/etc/openreview/openreview.config.json`); environment variables override it, credentials stay environment-only, and any field the runtime does not read is rejected at startup rather than ignored. Run deterministic verification:
   ```bash
   python3 skills/openreview/scripts/verify_openreview.py .
   ```

@@ -315,7 +315,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let config = Config::from_env()?;
+    let config = Config::from_env_with_file(cli.config.as_deref())?;
 
     match cli.command {
         Commands::Serve { host, port } => {
