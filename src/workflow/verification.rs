@@ -192,13 +192,36 @@ impl ProjectVerifier {
 fn evidence_of_executed_tests(name: &str, stdout: &str, stderr: &str) -> bool {
     let combined = format!("{stdout}\n{stderr}");
     if name == "Cargo Test" {
-        return combined.lines().any(|line| {
-            line.trim()
-                .strip_prefix("running ")
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|count| count.parse::<usize>().ok())
-                .is_some_and(|count| count > 0)
-        });
+        // The `running N tests` line is a discovery count that includes
+        // ignored tests; only the final result summaries prove execution.
+        let mut summaries = 0usize;
+        let mut executed = 0usize;
+        let mut failed = 0usize;
+        for line in combined.lines() {
+            let Some(summary) = line.trim().strip_prefix("test result:") else {
+                continue;
+            };
+            summaries += 1;
+            let count_before = |label: &str| {
+                summary
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .find(|pair| pair[1].trim_end_matches(';') == label)
+                    .and_then(|pair| pair[0].parse::<usize>().ok())
+            };
+            let (Some(passed), Some(failed_count)) =
+                (count_before("passed"), count_before("failed"))
+            else {
+                return false; // malformed summary: verification unavailable
+            };
+            if summary.contains("FAILED") {
+                return false;
+            }
+            executed += passed + failed_count;
+            failed += failed_count;
+        }
+        return summaries > 0 && failed == 0 && executed > 0;
     }
     if name == "Go Test" {
         return combined.lines().any(|line| {
@@ -334,7 +357,10 @@ mod tests {
     #[test]
     fn standard_test_runners_require_positive_execution_evidence() {
         let evidence = [
-            ("Cargo Test", "running 2 tests\ntest result: ok. 2 passed;"),
+            (
+                "Cargo Test",
+                "running 2 tests\ntest result: ok. 2 passed; 0 failed;",
+            ),
             ("Bun Test", "3 pass\n0 fail"),
             ("NPM Test", "Tests: 2 passed, 2 total"),
             ("Go Test", "ok  example/repo 0.012s"),
@@ -361,6 +387,57 @@ mod tests {
                 "false positive evidence for {runner}"
             );
         }
+    }
+
+    #[test]
+    fn cargo_evidence_requires_executed_tests_from_result_summaries() {
+        // Passing: executed tests in the final summary qualify.
+        assert!(evidence_of_executed_tests(
+            "Cargo Test",
+            "running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ""
+        ));
+        // Mixed: some ignored tests do not block executed passing tests.
+        assert!(evidence_of_executed_tests(
+            "Cargo Test",
+            "running 3 tests\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+            ""
+        ));
+        // Multiple suites aggregate: an empty suite plus a passing suite qualifies.
+        assert!(evidence_of_executed_tests(
+            "Cargo Test",
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored",
+            ""
+        ));
+        // Ignored-only: discovery count is positive but nothing executed.
+        assert!(!evidence_of_executed_tests(
+            "Cargo Test",
+            "running 3 tests\ntest result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out",
+            ""
+        ));
+        // Zero-test suite.
+        assert!(!evidence_of_executed_tests(
+            "Cargo Test",
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ""
+        ));
+        // Failed suite never qualifies, even with passing tests alongside.
+        assert!(!evidence_of_executed_tests(
+            "Cargo Test",
+            "running 2 tests\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+            ""
+        ));
+        // Malformed or absent summaries never qualify.
+        assert!(!evidence_of_executed_tests(
+            "Cargo Test",
+            "running 2 tests\ntest result: ok.",
+            ""
+        ));
+        assert!(!evidence_of_executed_tests(
+            "Cargo Test",
+            "running 2 tests",
+            ""
+        ));
     }
 
     #[test]
