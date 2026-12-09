@@ -8,6 +8,7 @@ its own. Python standard library only. No shell execution or network access.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -20,6 +21,14 @@ import sys
 import tempfile
 from typing import Callable, Sequence
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # Non-POSIX platforms fall back to msvcrt below.
+    fcntl = None
+    import msvcrt
+else:
+    msvcrt = None
 
 
 PHASES = ("baseline", "intervention", "reversal", "negative-control")
@@ -73,6 +82,35 @@ def save_case(folder: str, data: dict) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def case_lock(folder: str):
+    """Serialize ledger transactions across processes; atomic rename alone cannot stop lost updates."""
+    handle = (Path(folder) / ".case.lock").open("a+")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        handle.close()
+
+
+def mutate_case(folder: str, mutate: Callable[[dict], dict]) -> dict:
+    """Re-read, mutate and save inside one locked transaction so IDs come from fresh state."""
+    with case_lock(folder):
+        data = read_case(folder)
+        result = mutate(data)
+        save_case(folder, data)
+        return result
 
 
 def require_hypothesis(data: dict, hypothesis: str) -> None:
@@ -205,27 +243,32 @@ def cmd_init(args) -> None:
 
 
 def cmd_hypothesis(args) -> None:
-    data = read_case(args.folder)
-    record = {"id": f"H-{len(data['hypotheses']) + 1}", "claim": args.claim,
-              "discriminating_test": args.test, "created_at": utc_now()}
-    data["hypotheses"].append(record)
-    save_case(args.folder, data)
-    print(json.dumps(record, ensure_ascii=False))
+    def add(data: dict) -> dict:
+        record = {"id": f"H-{len(data['hypotheses']) + 1}", "claim": args.claim,
+                  "discriminating_test": args.test, "created_at": utc_now()}
+        data["hypotheses"].append(record)
+        return record
+
+    print(json.dumps(mutate_case(args.folder, add), ensure_ascii=False))
 
 
 def cmd_evidence(args) -> None:
-    data = read_case(args.folder)
-    require_hypothesis(data, args.hypothesis)
+    require_hypothesis(read_case(args.folder), args.hypothesis)
     source = Path(args.source).resolve() if args.source else None
     if source and (not source.is_file() or not source.exists()):
         raise ValueError("source must be an existing readable file")
-    record = {"id": f"E-{len(data['evidence']) + 1}", "hypothesis": args.hypothesis,
-              "kind": args.kind, "effect": args.effect, "note": args.note,
-              "source": str(source) if source else None,
-              "sha256": sha256(source) if source else None, "created_at": utc_now()}
-    data["evidence"].append(record)
-    save_case(args.folder, data)
-    print(json.dumps(record, ensure_ascii=False))
+    digest = sha256(source) if source else None
+
+    def add(data: dict) -> dict:
+        require_hypothesis(data, args.hypothesis)
+        record = {"id": f"E-{len(data['evidence']) + 1}", "hypothesis": args.hypothesis,
+                  "kind": args.kind, "effect": args.effect, "note": args.note,
+                  "source": str(source) if source else None,
+                  "sha256": digest, "created_at": utc_now()}
+        data["evidence"].append(record)
+        return record
+
+    print(json.dumps(mutate_case(args.folder, add), ensure_ascii=False))
 
 
 def cmd_experiment(args) -> None:
@@ -241,11 +284,17 @@ def cmd_experiment(args) -> None:
     # Do not store CLI arguments; they might contain secrets. A command digest
     # permits correlation without disclosing the argument values.
     command_digest = fingerprint(json.dumps(argv, ensure_ascii=False).encode())
-    record = {"id": f"X-{len(data['experiments']) + 1}", "hypothesis": args.hypothesis,
-              "phase": args.phase, "time": utc_now(), "command_sha256": command_digest,
-              "outcomes": [run["verdict"] for run in runs], "runs": runs}
-    data["experiments"].append(record)
-    save_case(args.folder, data)
+
+    # Oracle runs stay outside the lock; only the ID assignment and append commit under it.
+    def add(fresh: dict) -> dict:
+        require_hypothesis(fresh, args.hypothesis)
+        record = {"id": f"X-{len(fresh['experiments']) + 1}", "hypothesis": args.hypothesis,
+                  "phase": args.phase, "time": utc_now(), "command_sha256": command_digest,
+                  "outcomes": [run["verdict"] for run in runs], "runs": runs}
+        fresh["experiments"].append(record)
+        return record
+
+    record = mutate_case(args.folder, add)
     print(json.dumps({"experiment": record["id"], "phase": record["phase"],
                       "outcomes": record["outcomes"]}))
 
@@ -361,40 +410,45 @@ def cmd_trace(args) -> None:
     except json.JSONDecodeError as err:
         raise ValueError(f"trace file is not valid JSON: {err}")
     findings = analyze_trace_payload(trace_data)
-    record = {
-        "id": f"E-{len(data['evidence']) + 1}",
-        "hypothesis": args.hypothesis,
-        "kind": "observation",
-        "effect": "supports" if findings["failing_count"] > 0 else "neutral",
-        "note": f"Trace analysis: {findings['summary']}",
-        "source": str(trace_path),
-        "sha256": digest,
-        "created_at": utc_now(),
-        "trace_metadata": findings
-    }
-    data["evidence"].append(record)
-    save_case(args.folder, data)
-    print(json.dumps(record, ensure_ascii=False, indent=2))
+
+    def add(fresh: dict) -> dict:
+        require_hypothesis(fresh, args.hypothesis)
+        record = {
+            "id": f"E-{len(fresh['evidence']) + 1}",
+            "hypothesis": args.hypothesis,
+            "kind": "observation",
+            "effect": "supports" if findings["failing_count"] > 0 else "neutral",
+            "note": f"Trace analysis: {findings['summary']}",
+            "source": str(trace_path),
+            "sha256": digest,
+            "created_at": utc_now(),
+            "trace_metadata": findings
+        }
+        fresh["evidence"].append(record)
+        return record
+
+    print(json.dumps(mutate_case(args.folder, add), ensure_ascii=False, indent=2))
 
 
 def cmd_link(args) -> None:
-    data = read_case(args.folder)
-    require_hypothesis(data, args.parent)
-    require_hypothesis(data, args.child)
-    if args.parent == args.child:
-        raise ValueError("cannot link hypothesis to itself")
-    if "causal_links" not in data:
-        data["causal_links"] = []
-    check_causal_cycle(data["causal_links"], args.parent, args.child)
-    link = {
-        "parent": args.parent,
-        "child": args.child,
-        "relation": args.relation,
-        "created_at": utc_now()
-    }
-    data["causal_links"].append(link)
-    save_case(args.folder, data)
-    print(json.dumps(link, ensure_ascii=False, indent=2))
+    def add(data: dict) -> dict:
+        require_hypothesis(data, args.parent)
+        require_hypothesis(data, args.child)
+        if args.parent == args.child:
+            raise ValueError("cannot link hypothesis to itself")
+        if "causal_links" not in data:
+            data["causal_links"] = []
+        check_causal_cycle(data["causal_links"], args.parent, args.child)
+        link = {
+            "parent": args.parent,
+            "child": args.child,
+            "relation": args.relation,
+            "created_at": utc_now()
+        }
+        data["causal_links"].append(link)
+        return link
+
+    print(json.dumps(mutate_case(args.folder, add), ensure_ascii=False, indent=2))
 
 
 def cmd_flake(args) -> None:
@@ -433,19 +487,23 @@ def cmd_flake(args) -> None:
         "time": utc_now()
     }
 
-    record = {
-        "id": f"E-{len(data['evidence']) + 1}",
-        "hypothesis": args.hypothesis,
-        "kind": "observation",
-        "effect": "supports" if failure_rate > 0 else "neutral",
-        "note": f"Flake analysis: {classification} (failure_rate={failure_rate:.1%}, runs={args.repeats})",
-        "source": None,
-        "sha256": None,
-        "created_at": utc_now(),
-        "flake_metrics": result
-    }
-    data["evidence"].append(record)
-    save_case(args.folder, data)
+    def add(fresh: dict) -> dict:
+        require_hypothesis(fresh, args.hypothesis)
+        record = {
+            "id": f"E-{len(fresh['evidence']) + 1}",
+            "hypothesis": args.hypothesis,
+            "kind": "observation",
+            "effect": "supports" if failure_rate > 0 else "neutral",
+            "note": f"Flake analysis: {classification} (failure_rate={failure_rate:.1%}, runs={args.repeats})",
+            "source": None,
+            "sha256": None,
+            "created_at": utc_now(),
+            "flake_metrics": result
+        }
+        fresh["evidence"].append(record)
+        return record
+
+    mutate_case(args.folder, add)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -795,19 +853,23 @@ def cmd_bisect(args) -> None:
         "culprit_commit": culprit,
         "time": utc_now()
     }
-    record = {
-        "id": f"E-{len(data['evidence']) + 1}",
-        "hypothesis": args.hypothesis,
-        "kind": "observation",
-        "effect": "supports" if culprit else "neutral",
-        "note": f"Git bisect: first bad commit is {culprit or 'unresolved'}",
-        "source": None,
-        "sha256": None,
-        "created_at": utc_now(),
-        "bisect_metadata": result
-    }
-    data["evidence"].append(record)
-    save_case(args.folder, data)
+    def add(fresh: dict) -> dict:
+        require_hypothesis(fresh, args.hypothesis)
+        record = {
+            "id": f"E-{len(fresh['evidence']) + 1}",
+            "hypothesis": args.hypothesis,
+            "kind": "observation",
+            "effect": "supports" if culprit else "neutral",
+            "note": f"Git bisect: first bad commit is {culprit or 'unresolved'}",
+            "source": None,
+            "sha256": None,
+            "created_at": utc_now(),
+            "bisect_metadata": result
+        }
+        fresh["evidence"].append(record)
+        return record
+
+    mutate_case(args.folder, add)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

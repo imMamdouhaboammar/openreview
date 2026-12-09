@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import multiprocessing
 from pathlib import Path
 import os
 import sys
@@ -10,7 +11,35 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import deep_digger  # noqa: E402
 from deep_digger import main, ddmin, classify_case, run_command  # noqa: E402
+
+
+def _synced_read_case(barrier):
+    original = deep_digger.read_case
+
+    def read(folder):
+        data = original(folder)
+        try:
+            barrier.wait(timeout=5)
+        except Exception:
+            pass
+        return data
+
+    return read
+
+
+def _evidence_worker(case, hypothesis, note, barrier, queue):
+    deep_digger.read_case = _synced_read_case(barrier)
+    queue.put(main(["evidence", case, "--hypothesis", hypothesis, "--kind", "observation",
+                    "--effect", "supports", "--note", note]))
+
+
+def _experiment_worker(case, hypothesis, barrier, queue):
+    deep_digger.read_case = _synced_read_case(barrier)
+    queue.put(main(["experiment", case, "--hypothesis", hypothesis, "--phase", "baseline",
+                    "--repeats", "1", "--allow-exec", "--",
+                    sys.executable, "-c", "raise SystemExit(1)"]))
 
 
 def invoke(*args):
@@ -40,6 +69,41 @@ class CliTests(unittest.TestCase):
         self.assertEqual(64, len(record["sha256"]))
         self.assertEqual("unverified", classify_case(json.loads((self.case / "case.json").read_text()), hypothesis_id)["status"])
         self.assertNotEqual(0, invoke("evidence", str(self.case), "--hypothesis", "H-unknown", "--effect", "supports", "--kind", "observation", "--note", "wrong")[0])
+
+    def test_concurrent_evidence_writers_keep_both_records(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "race", "--test", "vary")
+        hid = json.loads(out)["id"]
+        barrier = multiprocessing.Barrier(2)
+        queue = multiprocessing.Queue()
+        procs = [multiprocessing.Process(target=_evidence_worker,
+                                         args=(str(self.case), hid, f"note-{i}", barrier, queue))
+                 for i in range(2)]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+        self.assertEqual([0, 0], sorted(queue.get() for _ in procs))
+        data = json.loads((self.case / "case.json").read_text())
+        self.assertEqual(2, len(data["evidence"]))
+        self.assertEqual({"E-1", "E-2"}, {e["id"] for e in data["evidence"]})
+        self.assertEqual({"note-0", "note-1"}, {e["note"] for e in data["evidence"]})
+
+    def test_concurrent_experiment_completions_keep_both_records(self):
+        _, out = invoke("hypothesis", str(self.case), "--claim", "race", "--test", "vary")
+        hid = json.loads(out)["id"]
+        barrier = multiprocessing.Barrier(2)
+        queue = multiprocessing.Queue()
+        procs = [multiprocessing.Process(target=_experiment_worker,
+                                         args=(str(self.case), hid, barrier, queue))
+                 for _ in range(2)]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+        self.assertEqual([0, 0], sorted(queue.get() for _ in procs))
+        data = json.loads((self.case / "case.json").read_text())
+        self.assertEqual(2, len(data["experiments"]))
+        self.assertEqual({"X-1", "X-2"}, {x["id"] for x in data["experiments"]})
 
     def test_missing_causal_gates_not_confirmed(self):
         _, out = invoke("hypothesis", str(self.case), "--claim", "bad parser", "--test", "replace parser")
