@@ -557,12 +557,85 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Startup gets one total budget across all Docker preflight probes so a
+/// stalled daemon surfaces as a bounded, explicit failure instead of a hang.
+const DOCKER_PREFLIGHT_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const DOCKER_PREFLIGHT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run one Docker preflight command under a hard deadline, mirroring the
+/// timeout-aware execution the Docker driver uses for sandbox commands. On
+/// timeout the child is killed and reaped so no probe process is left behind.
+fn run_docker_preflight(
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let timeout = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(DOCKER_PREFLIGHT_COMMAND_TIMEOUT);
+    if timeout.is_zero() {
+        return Err(preflight_timeout_error(args, timeout));
+    }
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes on threads so a verbose child cannot block on a full pipe.
+    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: stdout_reader.join().unwrap_or_default(),
+                stderr: stderr_reader.join().unwrap_or_default(),
+            });
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Reader threads are left detached: a killed child's descendants
+            // can hold the pipes open, and joining could block past the deadline.
+            return Err(preflight_timeout_error(args, timeout));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn preflight_timeout_error(args: &[&str], timeout: std::time::Duration) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "docker {} timed out after {}s; the daemon may be stalled",
+            args.first().copied().unwrap_or_default(),
+            timeout.as_secs().max(1)
+        ),
+    )
+}
+
 fn validate_isolated_docker_backend(config: &Config) -> Result<()> {
+    validate_docker_preflight(config, DOCKER_PREFLIGHT_TOTAL_TIMEOUT)
+}
+
+fn validate_docker_preflight(config: &Config, total_timeout: std::time::Duration) -> Result<()> {
     use openreview::error::AppError;
     use std::path::Path;
-    let output = std::process::Command::new("docker")
-        .args(["info", "--format", "{{json .SecurityOptions}}"])
-        .output()
+    let deadline = std::time::Instant::now() + total_timeout;
+    let output = run_docker_preflight(&["info", "--format", "{{json .SecurityOptions}}"], deadline)
         .map_err(|e| AppError::Config(format!("Docker execution backend is unavailable: {e}")))?;
     let security = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() || !security.contains("rootless") {
@@ -570,10 +643,11 @@ fn validate_isolated_docker_backend(config: &Config) -> Result<()> {
             "Webhook execution requires a reachable dedicated rootless Docker daemon (DOCKER_HOST); refusing host/rootful execution".into(),
         ));
     }
-    let cgroups = std::process::Command::new("docker")
-        .args(["info", "--format", "{{.CgroupDriver}}/{{.CgroupVersion}}"])
-        .output()
-        .map_err(|e| AppError::Config(format!("Unable to inspect Docker cgroup support: {e}")))?;
+    let cgroups = run_docker_preflight(
+        &["info", "--format", "{{.CgroupDriver}}/{{.CgroupVersion}}"],
+        deadline,
+    )
+    .map_err(|e| AppError::Config(format!("Unable to inspect Docker cgroup support: {e}")))?;
     if !cgroups.status.success()
         || !effective_cgroup_driver(&String::from_utf8_lossy(&cgroups.stdout))
     {
@@ -581,9 +655,7 @@ fn validate_isolated_docker_backend(config: &Config) -> Result<()> {
             "Rootless Docker must use systemd cgroup driver and cgroup v2; otherwise memory, CPU and process limits may be silently ignored".into(),
         ));
     }
-    let image = std::process::Command::new("docker")
-        .args(["image", "inspect", "openreview-sandbox:latest"])
-        .output()
+    let image = run_docker_preflight(&["image", "inspect", "openreview-sandbox:latest"], deadline)
         .map_err(|e| AppError::Config(format!("Unable to inspect sandbox image: {e}")))?;
     if !image.status.success() {
         return Err(AppError::Config(
@@ -606,8 +678,12 @@ fn validate_isolated_docker_backend(config: &Config) -> Result<()> {
         .map_err(|e| AppError::Config(format!("Sandbox workspace is not writable: {e}")))?;
     std::fs::write(probe.path().join("probe"), b"sandbox-mount-ready")
         .map_err(|e| AppError::Config(format!("Cannot initialize sandbox workspace probe: {e}")))?;
-    let probe_result = std::process::Command::new("docker")
-        .args([
+    let mount = format!(
+        "type=bind,source={},target=/workspace",
+        probe.path().display()
+    );
+    let probe_result = run_docker_preflight(
+        &[
             "run",
             "--rm",
             // Match the actual sandbox's identity: UID 0 in the container
@@ -617,17 +693,15 @@ fn validate_isolated_docker_backend(config: &Config) -> Result<()> {
             "--read-only",
             "--cap-drop=ALL",
             "--mount",
-            &format!(
-                "type=bind,source={},target=/workspace",
-                probe.path().display()
-            ),
+            &mount,
             "openreview-sandbox:latest",
             "sh",
             "-c",
             "cat /workspace/probe && printf writable > /workspace/probe-write",
-        ])
-        .output()
-        .map_err(|e| AppError::Config(format!("Sandbox mount validation could not run: {e}")))?;
+        ],
+        deadline,
+    )
+    .map_err(|e| AppError::Config(format!("Sandbox mount validation could not run: {e}")))?;
     if !probe_result.status.success()
         || probe_result.stdout != b"sandbox-mount-ready"
         || std::fs::read(probe.path().join("probe-write"))
@@ -649,6 +723,132 @@ fn effective_cgroup_driver(info: &str) -> bool {
 #[cfg(test)]
 mod docker_preflight_tests {
     use super::*;
+
+    // PATH is process-global, so the fixture tests below must not interleave.
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Installs a fake `docker` executable first on PATH; restores PATH on drop.
+    struct FakeDocker {
+        _fixture: tempfile::TempDir,
+        original_path: std::ffi::OsString,
+    }
+
+    impl FakeDocker {
+        fn install(script: &str) -> Self {
+            let fixture = tempfile::tempdir().unwrap();
+            let executable = fixture.path().join("docker");
+            std::fs::write(&executable, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let original_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![fixture.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&original_path));
+            unsafe {
+                std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+            }
+            Self {
+                _fixture: fixture,
+                original_path,
+            }
+        }
+    }
+
+    impl Drop for FakeDocker {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::set_var("PATH", &self.original_path);
+            }
+        }
+    }
+
+    fn preflight_test_config(workspace: &std::path::Path) -> Config {
+        Config {
+            github_app_id: String::new(),
+            github_app_private_key: String::new(),
+            github_app_webhook_secret: String::new(),
+            github_app_installation_id: None,
+            allowed_installation_ids: Default::default(),
+            review_allowed_actors: Default::default(),
+            allow_public_reviews: false,
+            review_quota: Default::default(),
+            bot_username: "openreview".into(),
+            e2e_probe_policy: Default::default(),
+            llm_provider: "test".into(),
+            model_name: "test-model".into(),
+            anthropic_api_key: None,
+            openai_api_key: None,
+            openrouter_api_key: None,
+            opencode_api_key: None,
+            opencode_custom_url: None,
+            opencode_custom_protocol: None,
+            openai_base_url: None,
+            gemini_api_key: None,
+            ollama_base_url: None,
+            sandbox_driver: "docker".into(),
+            job_api_token: None,
+            max_concurrent_jobs: 1,
+            max_job_duration_secs: 1800,
+            sandbox_workspace_dir: workspace.to_string_lossy().into_owned(),
+            host: "127.0.0.1".into(),
+            port: 3000,
+        }
+    }
+
+    #[test]
+    fn stalled_docker_fails_preflight_within_deadline() {
+        let _lock = PATH_LOCK.lock().unwrap();
+        let _docker = FakeDocker::install("#!/bin/sh\nsleep 300\n");
+        let workspace = tempfile::tempdir().unwrap();
+        let config = preflight_test_config(workspace.path());
+        let started = std::time::Instant::now();
+        let error = validate_docker_preflight(&config, std::time::Duration::from_secs(1))
+            .expect_err("a stalled docker must fail preflight, not hang startup");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "preflight took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn healthy_docker_passes_preflight() {
+        let _lock = PATH_LOCK.lock().unwrap();
+        // Emulates a rootless daemon: answers both `info` probes, has the
+        // sandbox image, and runs the mount probe against the bind source.
+        let _docker = FakeDocker::install(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             info)\n\
+             case \"$3\" in\n\
+             *SecurityOptions*) echo '[\"name=rootless\"]' ;;\n\
+             *CgroupDriver*) echo 'systemd/2' ;;\n\
+             esac ;;\n\
+             image) exit 0 ;;\n\
+             run)\n\
+             mount='' script='' prev=''\n\
+             for a in \"$@\"; do\n\
+             case \"$a\" in type=bind,*) mount=\"$a\" ;; esac\n\
+             if [ \"$prev\" = '-c' ]; then script=\"$a\"; fi\n\
+             prev=\"$a\"\n\
+             done\n\
+             src=$(printf '%s' \"$mount\" | sed -n 's/.*source=\\([^,]*\\).*/\\1/p')\n\
+             script=$(printf '%s' \"$script\" | sed \"s|/workspace|$src|g\")\n\
+             sh -c \"$script\" ;;\n\
+             esac\n",
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let config = preflight_test_config(workspace.path());
+        validate_docker_preflight(&config, std::time::Duration::from_secs(30))
+            .expect("a healthy rootless daemon must pass preflight");
+    }
 
     #[test]
     fn refuse_rootless_daemon_without_enforced_cgroup_driver() {
