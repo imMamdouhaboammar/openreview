@@ -14,23 +14,43 @@ struct Frontmatter {
     description: String,
 }
 
+// A delimiter is a whole line containing only `---` plus optional trailing
+// whitespace; a suffix such as `---junk` makes the line ordinary content.
+fn is_delimiter_line(line: &str) -> bool {
+    line.trim_end() == "---"
+}
+
+fn line_content(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 pub fn parse_skill_file(raw: &str) -> Result<SkillMetadata> {
     let trimmed = raw.trim();
-    if !trimmed.starts_with("---") {
+    let (opening, rest) = match trimmed.split_once('\n') {
+        Some((first, rest)) => (line_content(first), rest),
+        None => (trimmed, ""),
+    };
+    if !is_delimiter_line(opening) {
         return Err(AppError::Skill(
             "No frontmatter delimiter found at start".to_string(),
         ));
     }
 
-    let rest = &trimmed[3..];
-    let end_idx = rest
-        .find("\n---")
-        .or_else(|| rest.find("\r\n---"))
+    let mut offset = 0;
+    let mut closing = None;
+    for line in rest.split_inclusive('\n') {
+        if is_delimiter_line(line_content(line)) {
+            closing = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let (fm_end, body_start) = closing
         .ok_or_else(|| AppError::Skill("Closing frontmatter delimiter not found".to_string()))?;
 
-    let fm_yaml = &rest[..end_idx].trim();
-    let body_start = end_idx + 4; // Skip \n---
-    let body = rest[body_start..].trim_start_matches(['\r', '\n']).trim();
+    let fm_yaml = rest[..fm_end].trim();
+    let body = rest[body_start..].trim();
 
     let fm: Frontmatter = serde_yaml::from_str(fm_yaml)
         .map_err(|e| AppError::Skill(format!("Failed to parse YAML frontmatter: {e}")))?;
@@ -82,6 +102,55 @@ description: Review Rust code for idioms, safety, and performance
     fn test_missing_frontmatter() {
         let raw = "# Just a markdown file";
         assert!(parse_skill_file(raw).is_err());
+    }
+
+    #[test]
+    fn test_crlf_skill_parsing() {
+        let raw = "---\r\nname: crlf-skill\r\ndescription: Parses with CRLF endings\r\n---\r\n\r\nBody line\r\n";
+        let skill = parse_skill_file(raw).unwrap();
+        assert_eq!(skill.name, "crlf-skill");
+        assert_eq!(skill.description, "Parses with CRLF endings");
+        assert!(skill.content.contains("Body line"));
+    }
+
+    #[test]
+    fn test_malformed_closing_delimiter_rejected() {
+        let raw = "---\nname: example\ndescription: valid\n---not-a-delimiter\nbody";
+        assert!(parse_skill_file(raw).is_err());
+    }
+
+    #[test]
+    fn test_crlf_malformed_closing_delimiter_rejected() {
+        let raw = "---\r\nname: example\r\ndescription: valid\r\n---not-a-delimiter\r\nbody";
+        assert!(parse_skill_file(raw).is_err());
+    }
+
+    #[test]
+    fn test_malformed_opening_delimiter_rejected() {
+        let raw = "---junk\nname: example\ndescription: valid\n---\nbody";
+        assert!(parse_skill_file(raw).is_err());
+    }
+
+    #[test]
+    fn test_missing_closing_delimiter() {
+        let raw = "---\nname: example\ndescription: valid\nbody without a closing line";
+        assert!(parse_skill_file(raw).is_err());
+    }
+
+    #[test]
+    fn test_delimiter_trailing_whitespace_accepted() {
+        let raw = "---  \nname: example\ndescription: valid\n---\t\nbody";
+        let skill = parse_skill_file(raw).unwrap();
+        assert_eq!(skill.content, "body");
+    }
+
+    #[test]
+    fn test_body_after_closing_delimiter_preserved() {
+        let raw = "---\nname: example\ndescription: valid\n---\nfirst\n---\nsecond";
+        let skill = parse_skill_file(raw).unwrap();
+        assert!(skill.content.contains("first"));
+        assert!(skill.content.contains("---"));
+        assert!(skill.content.contains("second"));
     }
 
     #[test]
