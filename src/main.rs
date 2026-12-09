@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tracing::{Level, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
-use openreview::cli::{Cli, Commands};
+use openreview::cli::{CacheAction, Cli, Commands};
 use openreview::config::Config;
 use openreview::e2e::truncate_with_ellipsis;
 use openreview::error::{AppError, Result};
@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
 
     if let Commands::E2e { subcommand } = &cli.command {
         use openreview::cli::E2eSubcommands;
-        use openreview::e2e::{E2eSubsystem, ReplayEngine};
+        use openreview::e2e::{CacheInventory, E2eSubsystem, ReplayEngine};
         use std::path::PathBuf;
 
         let subsystem = E2eSubsystem::new();
@@ -240,8 +240,8 @@ async fn main() -> Result<()> {
             }
             E2eSubcommands::Cache { action, cache_dir } => {
                 let path = PathBuf::from(cache_dir);
-                match action.as_str() {
-                    "clean" => {
+                match action {
+                    CacheAction::Clean => {
                         if path.exists() {
                             std::fs::remove_dir_all(&path).map_err(|e| {
                                 openreview::error::AppError::Workflow(format!(
@@ -281,33 +281,49 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
-                    _ => {
-                        let count = if path.exists() {
-                            std::fs::read_dir(&path)
-                                .map(|entries| entries.filter_map(std::result::Result::ok).count())
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        println!(
-                            "┌──────────────────────────────────────────────────────────────────────────────┐"
-                        );
-                        println!(
-                            "│  📁 REPLAY CACHE INVENTORY                                                   │"
-                        );
-                        println!(
-                            "├──────────────────────────────────────────────────────────────────────────────┤"
-                        );
-                        println!(
-                            "│  • Stored Manifests : {:<55} │",
-                            format!("{count} entries")
-                        );
-                        let disp_path = format!("{}", path.display());
-                        let disp = truncate_with_ellipsis(&disp_path, 55);
-                        println!("│  • Storage Directory: {:<55} │", disp);
-                        println!(
-                            "└──────────────────────────────────────────────────────────────────────────────┘"
-                        );
+                    CacheAction::Status => {
+                        let engine = ReplayEngine::new(path.clone());
+                        match engine.inventory()? {
+                            CacheInventory::Missing => {
+                                println!(
+                                    "┌──────────────────────────────────────────────────────────────────────────────┐"
+                                );
+                                println!(
+                                    "│  ℹ️  CACHE EMPTY                                                             │"
+                                );
+                                println!(
+                                    "├──────────────────────────────────────────────────────────────────────────────┤"
+                                );
+                                let msg =
+                                    format!("Cache directory does not exist: {}", path.display());
+                                let disp = truncate_with_ellipsis(&msg, 74);
+                                println!("│  {:<74} │", disp);
+                                println!(
+                                    "└──────────────────────────────────────────────────────────────────────────────┘"
+                                );
+                            }
+                            CacheInventory::Manifests(count) => {
+                                println!(
+                                    "┌──────────────────────────────────────────────────────────────────────────────┐"
+                                );
+                                println!(
+                                    "│  📁 REPLAY CACHE INVENTORY                                                   │"
+                                );
+                                println!(
+                                    "├──────────────────────────────────────────────────────────────────────────────┤"
+                                );
+                                println!(
+                                    "│  • Stored Manifests : {:<55} │",
+                                    format!("{count} entries")
+                                );
+                                let disp_path = format!("{}", path.display());
+                                let disp = truncate_with_ellipsis(&disp_path, 55);
+                                println!("│  • Storage Directory: {:<55} │", disp);
+                                println!(
+                                    "└──────────────────────────────────────────────────────────────────────────────┘"
+                                );
+                            }
+                        }
                     }
                 }
             }

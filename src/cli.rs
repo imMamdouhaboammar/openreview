@@ -126,8 +126,8 @@ pub enum E2eSubcommands {
     /// Manage the E2E replay cache
     Cache {
         /// Cache operation: status or clean
-        #[arg(default_value = "status")]
-        action: String,
+        #[arg(value_enum, default_value_t = CacheAction::Status)]
+        action: CacheAction,
 
         /// Path to replay cache directory
         #[arg(long, default_value = ".openreview/e2e-cache")]
@@ -135,10 +135,61 @@ pub enum E2eSubcommands {
     },
 }
 
+/// Supported `e2e cache` operations; anything else is rejected at parse time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CacheAction {
+    #[default]
+    Status,
+    Clean,
+}
+
+impl std::fmt::Display for CacheAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Status => "status",
+            Self::Clean => "clean",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, E2eSubcommands};
+    use super::{CacheAction, Cli, Commands, E2eSubcommands};
     use clap::Parser;
+
+    #[test]
+    fn e2e_cache_parses_typed_actions_and_rejects_unknown_ones() {
+        for (raw, expected) in [
+            ("status", CacheAction::Status),
+            ("clean", CacheAction::Clean),
+        ] {
+            let args = Cli::try_parse_from(["openreview", "e2e", "cache", raw]).unwrap();
+            assert!(matches!(
+                args.command,
+                Commands::E2e {
+                    subcommand: E2eSubcommands::Cache {
+                        action,
+                        ..
+                    }
+                } if action == expected
+            ));
+        }
+
+        // Default action is status.
+        let args = Cli::try_parse_from(["openreview", "e2e", "cache"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Commands::E2e {
+                subcommand: E2eSubcommands::Cache {
+                    action: CacheAction::Status,
+                    ..
+                }
+            }
+        ));
+
+        // A misspelled action must fail parsing instead of falling back to status.
+        assert!(Cli::try_parse_from(["openreview", "e2e", "cache", "staus"]).is_err());
+    }
 
     #[test]
     fn e2e_command_parses_subcommands() {

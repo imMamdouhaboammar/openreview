@@ -12,7 +12,7 @@ pub use actions::{ActionEngine, ActionResult, E2eAction, Locator};
 pub use finder::{E2eErrorFinder, E2eFinding, FindingSeverity};
 pub use normalizer::SemanticNormalizer;
 pub use pruner::{DomPruner, SemanticElement};
-pub use replay::{RecordedStep, ReplayAnchor, ReplayEngine, ReplayManifest};
+pub use replay::{CacheInventory, RecordedStep, ReplayAnchor, ReplayEngine, ReplayManifest};
 pub use security::SecuritySanitizer;
 pub use settlement::{SettlementConfig, SettlementOracle};
 pub use text::truncate_with_ellipsis;

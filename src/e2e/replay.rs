@@ -36,6 +36,15 @@ pub struct ReplayManifest {
     pub steps: Vec<RecordedStep>,
 }
 
+/// Inventory state of the replay cache directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheInventory {
+    /// The cache directory does not exist yet.
+    Missing,
+    /// The cache directory exists and holds this many stored manifests.
+    Manifests(usize),
+}
+
 /// ACID Replay Engine with atomic disk persistence and monotonic deadline polling.
 pub struct ReplayEngine {
     cache_dir: PathBuf,
@@ -50,6 +59,47 @@ impl ReplayEngine {
             normalizer: SemanticNormalizer::new(),
             default_timeout: Duration::from_millis(5000),
         }
+    }
+
+    /// Inventory the cache directory, counting only owned manifests
+    /// (`*.replay.json` files); staging files, unrelated files, and
+    /// subdirectories are not manifests. A path that exists but is not a
+    /// directory, and any directory read failure, are errors instead of
+    /// being silently reported as an empty cache.
+    pub fn inventory(&self) -> Result<CacheInventory> {
+        if !self.cache_dir.exists() {
+            return Ok(CacheInventory::Missing);
+        }
+        if !self.cache_dir.is_dir() {
+            return Err(AppError::Workflow(format!(
+                "Replay cache path is not a directory: {}",
+                self.cache_dir.display()
+            )));
+        }
+        let entries = fs::read_dir(&self.cache_dir).map_err(|e| {
+            AppError::Workflow(format!(
+                "Failed to read replay cache dir {}: {e}",
+                self.cache_dir.display()
+            ))
+        })?;
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                AppError::Workflow(format!(
+                    "Failed to read entry in replay cache dir {}: {e}",
+                    self.cache_dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".replay.json"))
+            {
+                count += 1;
+            }
+        }
+        Ok(CacheInventory::Manifests(count))
     }
 
     /// Load a replay manifest from the cache directory.
@@ -195,6 +245,55 @@ mod tests {
             loaded.steps[0].appeared_anchors[0].normalized_text,
             "Your Cart"
         );
+    }
+
+    fn empty_manifest(test_name: &str) -> ReplayManifest {
+        ReplayManifest {
+            test_name: test_name.to_string(),
+            initial_route: "/".to_string(),
+            recorded_at: "2026-11-03T11:45:00Z".to_string(),
+            steps: vec![],
+        }
+    }
+
+    #[test]
+    fn test_inventory_counts_only_owned_manifests() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+        engine
+            .save_manifest_atomic(&empty_manifest("alpha"))
+            .unwrap();
+        engine
+            .save_manifest_atomic(&empty_manifest("beta"))
+            .unwrap();
+
+        // Unrelated files, staging artifacts, subdirectories, and a
+        // directory wearing a manifest suffix are not stored manifests.
+        fs::write(dir.path().join("unrelated.txt"), "x").unwrap();
+        fs::write(dir.path().join("alpha.replay.tmp.1234"), "x").unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+        fs::create_dir(dir.path().join("fake.replay.json")).unwrap();
+
+        assert_eq!(engine.inventory().unwrap(), CacheInventory::Manifests(2));
+    }
+
+    #[test]
+    fn test_inventory_distinguishes_missing_and_empty_cache() {
+        let dir = tempdir().unwrap();
+        let missing = ReplayEngine::new(dir.path().join("nope"));
+        assert_eq!(missing.inventory().unwrap(), CacheInventory::Missing);
+
+        let empty = ReplayEngine::new(dir.path().to_path_buf());
+        assert_eq!(empty.inventory().unwrap(), CacheInventory::Manifests(0));
+    }
+
+    #[test]
+    fn test_inventory_rejects_a_regular_file_as_cache_dir() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("afile");
+        fs::write(&file_path, "x").unwrap();
+        let engine = ReplayEngine::new(file_path);
+        assert!(engine.inventory().is_err());
     }
 
     #[tokio::test]
