@@ -18,10 +18,23 @@ from typing import Dict, List, Optional
 OPERATING_MODES = ["REVIEW", "FIX", "INVESTIGATE", "VERIFY_CONFIG"]
 
 
+# Explicit intent beats topic keywords: "review the config changes" reviews a topic, it does not request that topic's workflow.
+_NEGATED_MODIFICATION = re.compile(
+    r"(?:\bdo not\b|\bdon't\b|\bnever\b|\bwithout\b)[^.]*\b(?:fix|patch|change|changing|modify|modifying|edit|remediat\w*)\b"
+    r"|\bno changes\b|\bread[ -]?only\b"
+)
+_EXPLICIT_REVIEW = re.compile(
+    r"\breview\b|\b(?:audit|inspect|check|examine)\b[^.]*\b(?:changes?|diff|pull request|branch|code|bugs?|patch)\b"
+)
+
+
 def classify_intent(query: str) -> str:
     """Classify natural language user or PR intent into an orchestrator mode."""
     q = query.lower()
-    
+
+    if _NEGATED_MODIFICATION.search(q) or _EXPLICIT_REVIEW.search(q):
+        return "REVIEW"
+
     if any(k in q for k in ["setup", "configure", "config", "audit invariant", "verify-config"]):
         return "VERIFY_CONFIG"
     if any(k in q for k in ["why did", "flaky", "regression", "minimize", "ddmin", "root cause", "isolate"]):

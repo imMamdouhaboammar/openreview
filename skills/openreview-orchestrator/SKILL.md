@@ -35,6 +35,8 @@ The orchestrator classifies incoming user requests and PR events into four disti
 | **INVESTIGATE** | "why did this fail", "isolate regression", "minimize repro", "find root cause" | `deep-digger` (`ddmin`, `deep-digger-min`) | Bounded oracle execution | 1-minimal test case & causal hypothesis ledger |
 | **VERIFY_CONFIG** | "setup openreview", "verify config", "audit invariants", "check daemon" | `openreview verify-config`, `skills/openreview` | Host configuration inspection | Invariant audit report (`verify_openreview.py`) |
 
+Classification precedence: explicit intent is parsed before topic keywords. A negated modification ("review this patch without changing files") or an explicit review request ("review the configuration changes") classifies as **REVIEW** — configuration/patch vocabulary naming the subject of a review does not select VERIFY_CONFIG or FIX. Those modes require the corresponding action to be requested itself; unclear cases fall back to the read-only REVIEW mode.
+
 ---
 
 ## 2. Core Principles Integration (Poteto Mode)

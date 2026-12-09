@@ -33,6 +33,18 @@ class TestOrchestrator(unittest.TestCase):
         self.assertEqual(classify_intent("Minimize this large JSON crash reproducer with ddmin"), "INVESTIGATE")
         self.assertEqual(classify_intent("Isolate the regression in the auth module"), "INVESTIGATE")
 
+    def test_classify_intent_review_wins_over_topic_keywords(self):
+        # Topic vocabulary (config/patch) is the subject of the review, not the requested action.
+        self.assertEqual(classify_intent("Review the configuration changes"), "REVIEW")
+        self.assertEqual(classify_intent("Review the config file"), "REVIEW")
+        self.assertEqual(classify_intent("Audit the configuration changes"), "REVIEW")
+        self.assertEqual(classify_intent("Review this patch"), "REVIEW")
+
+    def test_classify_intent_negated_modification_is_review(self):
+        self.assertEqual(classify_intent("Review this patch without changing files"), "REVIEW")
+        self.assertEqual(classify_intent("Check this fix, do not change anything"), "REVIEW")
+        self.assertEqual(classify_intent("Read-only review of the setup"), "REVIEW")
+
     def test_classify_intent_config(self):
         self.assertEqual(classify_intent("Verify openreview config and sandbox setup"), "VERIFY_CONFIG")
         self.assertEqual(classify_intent("Audit invariants in openreview.config.json"), "VERIFY_CONFIG")
