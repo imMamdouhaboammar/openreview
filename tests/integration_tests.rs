@@ -90,6 +90,69 @@ fn explicit_invalid_job_deadline_is_rejected_before_startup() {
 }
 
 #[test]
+fn verify_config_fails_when_required_credentials_are_missing() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openreview"))
+        .arg("verify-config")
+        .env_remove("GITHUB_APP_ID")
+        .env_remove("GITHUB_APP_PRIVATE_KEY")
+        .env_remove("GITHUB_APP_WEBHOOK_SECRET")
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "missing required credentials must exit nonzero"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("[FAIL]"),
+        "failures must be reported as failures, not warnings: {stdout}"
+    );
+}
+
+#[test]
+fn verify_config_fails_on_unsupported_llm_provider() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openreview"))
+        .arg("verify-config")
+        .env("GITHUB_APP_ID", "12345")
+        .env("GITHUB_APP_PRIVATE_KEY", "dummy-key")
+        .env("GITHUB_APP_WEBHOOK_SECRET", "test-webhook-secret-xyz")
+        .env("LLM_PROVIDER", "bogus-provider")
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "an unsupported LLM provider must exit nonzero"
+    );
+}
+
+#[test]
+fn verify_config_valid_credentials_pass_as_static_only() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openreview"))
+        .arg("verify-config")
+        .env("GITHUB_APP_ID", "12345")
+        .env("GITHUB_APP_PRIVATE_KEY", "dummy-key")
+        .env("GITHUB_APP_WEBHOOK_SECRET", "test-webhook-secret-xyz")
+        .env("ANTHROPIC_API_KEY", "dummy-key")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "statically valid configuration must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("static"),
+        "a passing result must be labeled static-only: {stdout}"
+    );
+    assert!(
+        stdout.contains("no connectivity probe"),
+        "output must not claim connectivity without a probe: {stdout}"
+    );
+}
+
+#[test]
 fn actions_runner_rejects_missing_github_token_before_running_agent() {
     let temp = tempfile::tempdir().unwrap();
     let event_path = temp.path().join("event.json");

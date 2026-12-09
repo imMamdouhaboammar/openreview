@@ -474,20 +474,41 @@ async fn main() -> Result<()> {
             println!("  Sandbox Driver:  {}", config.sandbox_driver);
             println!("  Server Address:  {}:{}", config.host, config.port);
 
+            // Static validation only: no GitHub or provider probe is executed,
+            // so a pass must never be reported as connectivity.
+            let mut failures = Vec::new();
+
             match config.validate_github_credentials() {
-                Ok(_) => println!("  GitHub App Keys: [OK] Present and valid"),
-                Err(e) => println!("  GitHub App Keys: [WARN] {}", e),
+                Ok(_) => println!("  GitHub App Keys: [OK] Present (static check only)"),
+                Err(e) => {
+                    println!("  GitHub App Keys: [FAIL] {}", e);
+                    failures.push(e.to_string());
+                }
             }
 
             match config.validate_llm_credentials() {
                 Ok(_) => println!(
-                    "  LLM Credentials: [OK] Present and valid for {}",
+                    "  LLM Credentials: [OK] Present for {} (static check only)",
                     config.llm_provider
                 ),
-                Err(e) => println!("  LLM Credentials: [WARN] {}", e),
+                Err(e) => {
+                    println!("  LLM Credentials: [FAIL] {}", e);
+                    failures.push(e.to_string());
+                }
             }
 
-            println!("\nConfiguration check complete.");
+            println!("  Connectivity:    [NOT CHECKED] no connectivity probe was executed");
+
+            if !failures.is_empty() {
+                return Err(AppError::Config(format!(
+                    "Configuration check failed: {}",
+                    failures.join("; ")
+                )));
+            }
+
+            println!(
+                "\nConfiguration check complete: static validation passed (no connectivity probe performed)."
+            );
         }
         Commands::GithubAppUrl { .. } => unreachable!("handled before reading credentials"),
         Commands::E2e { .. } => unreachable!("handled before reading credentials"),

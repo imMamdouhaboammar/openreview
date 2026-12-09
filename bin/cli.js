@@ -47,7 +47,7 @@ Commands:
       Run autonomous E2E error finder, replay verification, or cache management
   
   verify-config
-      Validate environment variables, GitHub App credentials, and LLM connectivity
+      Validate environment variables and credentials (static checks only; no connectivity probe)
   
   doctor
       Run preflight health checks (Bun/Node, Rust, Cargo, Docker, Python 3)
