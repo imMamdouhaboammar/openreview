@@ -77,6 +77,82 @@ class TestOrchestrator(unittest.TestCase):
         errors = validate_review_markdown(bad_review)
         self.assertTrue(any("Missing required severity badge" in e for e in errors))
 
+    def test_validate_review_rejects_lone_badge(self):
+        errors = validate_review_markdown("🔴")
+        self.assertTrue(errors)
+
+    def test_validate_review_rejects_unclosed_suggestion_after_closed_block(self):
+        bad_review = (
+            "🔴 **Security: SQL Injection**\n"
+            "Line 42 in `src/db.rs`: Raw string concatenation in query.\n"
+            "\n"
+            "**Why:** Untrusted input can execute arbitrary SQL.\n"
+            "\n"
+            "```python\n"
+            "print('example')\n"
+            "```\n"
+            "\n"
+            "**Suggestion:**\n"
+            "```suggestion\n"
+            "let q = parameterized_query(id);\n"
+        )
+        errors = validate_review_markdown(bad_review)
+        self.assertTrue(any("Unclosed suggestion block" in e for e in errors))
+
+    def test_validate_review_rejects_missing_anchor(self):
+        bad_review = (
+            "🔴 **Security: SQL Injection**\n"
+            "\n"
+            "**Why:** Untrusted input can execute arbitrary SQL.\n"
+        )
+        errors = validate_review_markdown(bad_review)
+        self.assertTrue(any("anchor" in e for e in errors))
+
+    def test_validate_review_rejects_missing_reason(self):
+        bad_review = (
+            "🔴 **Security: SQL Injection**\n"
+            "Line 42 in `src/db.rs`: Raw string concatenation in query.\n"
+        )
+        errors = validate_review_markdown(bad_review)
+        self.assertTrue(any("Why" in e for e in errors))
+
+    def test_validate_review_rejects_reason_before_anchor(self):
+        bad_review = (
+            "🔴 **Security: SQL Injection**\n"
+            "**Why:** Untrusted input can execute arbitrary SQL.\n"
+            "Line 42 in `src/db.rs`: Raw string concatenation in query.\n"
+        )
+        errors = validate_review_markdown(bad_review)
+        self.assertTrue(any("before" in e for e in errors))
+
+    def test_validate_review_ignores_badge_inside_code_block(self):
+        bad_review = "```python\n# 🔴 not a finding\nprint('hi')\n```\n"
+        errors = validate_review_markdown(bad_review)
+        self.assertTrue(errors)
+
+    def test_validate_review_accepts_multiple_findings_mixed_languages(self):
+        first = format_finding(
+            severity="BLOCKER",
+            category="Security",
+            title="SQL Injection",
+            file_path="src/db.rs",
+            line=42,
+            why="Untrusted input can execute arbitrary SQL.",
+            suggestion="let q = parameterized_query(id);"
+        )
+        second = format_finding(
+            severity="SUGGESTION",
+            category="Performance",
+            title="N+1 Query",
+            file_path="src/list.py",
+            line=7,
+            why="Each item triggers a separate database round trip.",
+            suggestion="items = fetch_all(ids);"
+        )
+        mixed_block = "```python\nprint('evidence')\n```"
+        errors = validate_review_markdown(first + "\n\n" + mixed_block + "\n\n" + second)
+        self.assertEqual(errors, [])
+
     def test_skill_manifest_exists(self):
         skill_md = BASE_DIR / "SKILL.md"
         self.assertTrue(skill_md.exists())
