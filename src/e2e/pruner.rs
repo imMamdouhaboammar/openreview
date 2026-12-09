@@ -18,10 +18,135 @@ static HTML_COMMENT_RE: LazyLock<Regex> =
 static SVG_BODY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<svg([^>]*)>.*?</svg>").expect("valid svg regex"));
 
-static TAG_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<([a-zA-Z0-9]+)([^>]*)>(.*?)</[a-zA-Z0-9]+>|<([a-zA-Z0-9]+)([^>]*)/>"#)
-        .expect("valid tag regex")
-});
+/// HTML void elements never have a closing tag or inner content.
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// One opening tag found by [`scan_tags`], with its raw attributes and inner HTML.
+/// `start..end` spans the whole element, from its opening `<` to just past the
+/// closing tag's `>` (or just past the opening tag for void/self-closing ones).
+struct ScannedTag<'a> {
+    tag: String,
+    attrs: &'a str,
+    inner: &'a str,
+    start: usize,
+    end: usize,
+}
+
+/// Find the start of the closing tag matching the element whose content begins
+/// at `from`, counting nested elements with the same tag name.
+fn matching_close_start(lower: &str, from: usize, tag: &str) -> usize {
+    let bytes = lower.as_bytes();
+    let mut depth = 1usize;
+    let mut pos = from;
+    while let Some(lt) = lower[pos..].find('<').map(|rel| pos + rel) {
+        let is_close = bytes.get(lt + 1) == Some(&b'/');
+        let name_start = if is_close { lt + 2 } else { lt + 1 };
+        let mut name_end = name_start;
+        while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+            name_end += 1;
+        }
+        if lower[name_start..name_end] == *tag {
+            if is_close {
+                depth -= 1;
+                if depth == 0 {
+                    return lt;
+                }
+            } else if let Some(gt) = lower[name_end..].find('>').map(|rel| name_end + rel) {
+                // A self-closing nested tag does not open a new nesting level.
+                if bytes[gt - 1] != b'/' {
+                    depth += 1;
+                }
+            }
+        }
+        pos = lt + 1;
+    }
+    lower.len()
+}
+
+/// Scan every opening tag in document order. Descendants are scanned too: the
+/// scan resumes at each element's content, not after its closing tag, so
+/// nested interactive elements are never swallowed by an ancestor's match.
+fn scan_tags<'a>(html: &'a str, lower: &str) -> Vec<ScannedTag<'a>> {
+    let bytes = lower.as_bytes();
+    let mut tags = Vec::new();
+    let mut pos = 0;
+    while let Some(lt) = lower[pos..].find('<').map(|rel| pos + rel) {
+        let name_start = lt + 1;
+        if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+            pos = lt + 1;
+            continue;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+            name_end += 1;
+        }
+        let tag = &lower[name_start..name_end];
+
+        // Find the '>' ending this opening tag, ignoring '>' inside quoted values.
+        let mut gt = None;
+        let mut quote = 0u8;
+        let mut i = name_end;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                gt = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(gt) = gt else { break };
+
+        let attrs = &html[name_end..gt];
+        let content_start = gt + 1;
+        let (inner, end) = if attrs.trim_end().ends_with('/') || VOID_TAGS.contains(&tag) {
+            ("", content_start)
+        } else {
+            let close_start = matching_close_start(lower, content_start, tag);
+            let end = lower[close_start..]
+                .find('>')
+                .map(|rel| close_start + rel + 1)
+                .unwrap_or(lower.len());
+            (&html[content_start..close_start], end)
+        };
+        tags.push(ScannedTag {
+            tag: tag.to_string(),
+            attrs,
+            inner,
+            start: lt,
+            end,
+        });
+        pos = content_start;
+    }
+    tags
+}
+
+/// Remove hidden elements (with their content) from an HTML fragment, so an
+/// ancestor's text snippet never leaks text the page does not show.
+fn strip_hidden_subtrees(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0;
+    for scanned in scan_tags(html, &lower) {
+        if scanned.start < cursor {
+            continue; // inside a hidden subtree already removed
+        }
+        if HIDDEN_RE.is_match(scanned.attrs) {
+            out.push_str(&html[cursor..scanned.start]);
+            cursor = scanned.end;
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
 
 static ROLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\brole=["']([^"']+)["']"#).expect("valid role regex"));
@@ -146,27 +271,30 @@ impl DomPruner {
             "h1", "h2", "h3", "h4", "h5", "h6", "nav", "main", "header", "footer", "p", "li",
         ];
 
-        for cap in TAG_ATTR_RE.captures_iter(&cleaned) {
+        // ASCII-lowercased copy for case-insensitive tag matching; byte
+        // offsets are identical to `cleaned`, so slices stay aligned.
+        let lower = cleaned.to_ascii_lowercase();
+
+        // End offsets of hidden elements seen so far: nothing inside a hidden
+        // subtree is extracted, matching the page's visible content.
+        let mut hidden_ends: Vec<usize> = Vec::new();
+
+        for scanned in scan_tags(&cleaned, &lower) {
             if elements.len() >= self.max_nodes {
                 break;
             }
 
-            let tag = cap
-                .get(1)
-                .or_else(|| cap.get(4))
-                .map(|m| m.as_str().to_lowercase())
-                .unwrap_or_default();
+            if hidden_ends.iter().any(|&end| scanned.start < end) {
+                continue;
+            }
 
-            let attrs = cap
-                .get(2)
-                .or_else(|| cap.get(5))
-                .map(|m| m.as_str())
-                .unwrap_or_default();
-
-            let inner = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
+            let tag = scanned.tag;
+            let attrs = scanned.attrs;
+            let inner = scanned.inner;
 
             // Skip hidden elements
             if HIDDEN_RE.is_match(attrs) {
+                hidden_ends.push(scanned.end);
                 continue;
             }
 
@@ -195,8 +323,11 @@ impl DomPruner {
                 .or_else(|| ID_ATTR_RE.captures(attrs))
                 .map(|c| c[1].to_string());
 
-            // Extract plain text snippet
-            let clean_inner = STRIP_TAGS_RE.replace_all(inner, " ").trim().to_string();
+            // Extract plain text snippet from visible content only, collapsing
+            // multiline whitespace runs.
+            let visible_inner = strip_hidden_subtrees(inner);
+            let stripped = STRIP_TAGS_RE.replace_all(&visible_inner, " ");
+            let clean_inner = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
 
             let display_text = if matches!(tag.as_str(), "textarea" | "select" | "input")
                 && !clean_inner.is_empty()
@@ -295,7 +426,13 @@ mod tests {
             </nav>
         "#;
         let tree = pruner.extract_semantic_tree(html);
-        assert_eq!(tree.len(), 3); // a + button + input
+        // nav + a + button + input: the link nested inside nav is extracted
+        // too (before the fix, nav's match swallowed it and the count was 3).
+        assert_eq!(tree.len(), 4);
+
+        let link = tree.iter().find(|e| e.tag == "a").unwrap();
+        assert_eq!(link.text, "Home");
+        assert_eq!(link.name.as_deref(), Some("Home Link"));
 
         let btn = tree.iter().find(|e| e.tag == "button").unwrap();
         assert_eq!(btn.test_id.as_deref(), Some("checkout-btn"));
@@ -374,6 +511,112 @@ mod tests {
         assert!(tree[0].text.ends_with("..."));
         assert!(tree[0].text.is_char_boundary(tree[0].text.len()));
         assert!(tree[0].text.len() <= 80);
+    }
+
+    #[test]
+    fn test_nested_button_retains_test_id() {
+        let pruner = DomPruner::default();
+        let html = r#"<div><button data-testid="save">Save</button></div>"#;
+        let tree = pruner.extract_semantic_tree(html);
+        let btn = tree
+            .iter()
+            .find(|e| e.tag == "button")
+            .expect("nested button must be extracted");
+        assert_eq!(btn.test_id.as_deref(), Some("save"));
+        assert_eq!(btn.text, "Save");
+    }
+
+    #[test]
+    fn test_void_input_without_self_closing_slash_is_discovered() {
+        let pruner = DomPruner::default();
+        let html = r#"<form><input type="email" placeholder="Email"></form>"#;
+        let tree = pruner.extract_semantic_tree(html);
+        let input = tree
+            .iter()
+            .find(|e| e.tag == "input")
+            .expect("void input without a slash must be extracted");
+        assert_eq!(input.input_type.as_deref(), Some("email"));
+        assert_eq!(input.placeholder.as_deref(), Some("Email"));
+    }
+
+    #[test]
+    fn test_multiline_button_text_is_captured() {
+        let pruner = DomPruner::default();
+        let html = "<button data-testid=\"multi\">\n    Save\n    changes\n</button>";
+        let tree = pruner.extract_semantic_tree(html);
+        let btn = tree
+            .iter()
+            .find(|e| e.tag == "button")
+            .expect("button with multiline text must be extracted");
+        assert_eq!(btn.test_id.as_deref(), Some("multi"));
+        assert_eq!(btn.text, "Save changes");
+    }
+
+    #[test]
+    fn test_pretty_printed_page_extracts_nested_interactive_descendants() {
+        let pruner = DomPruner::default();
+        let html = r#"
+            <main>
+                <form action="/signup">
+                    <label>
+                        Email
+                        <input type="email" name="email" placeholder="Enter email">
+                    </label>
+                    <div class="actions">
+                        <a href="/help">Need help?</a>
+                        <button type="submit" data-testid="signup-submit">
+                            Create
+                            account
+                        </button>
+                    </div>
+                </form>
+            </main>
+        "#;
+        let tree = pruner.extract_semantic_tree(html);
+        let input = tree
+            .iter()
+            .find(|e| e.tag == "input")
+            .expect("input nested in label must be extracted");
+        assert_eq!(input.placeholder.as_deref(), Some("Enter email"));
+        let link = tree
+            .iter()
+            .find(|e| e.tag == "a")
+            .expect("link nested in div must be extracted");
+        assert_eq!(link.text, "Need help?");
+        let btn = tree
+            .iter()
+            .find(|e| e.tag == "button")
+            .expect("button nested in div must be extracted");
+        assert_eq!(btn.test_id.as_deref(), Some("signup-submit"));
+        assert_eq!(btn.text, "Create account");
+    }
+
+    #[test]
+    fn test_hidden_subtree_content_is_not_extracted() {
+        let pruner = DomPruner::default();
+        let html = r#"
+            <main>
+                <div style="display:none">
+                    Hidden debug info
+                    <button data-testid="hidden-btn">Hidden action</button>
+                </div>
+                <button data-testid="visible-btn">Visible action</button>
+            </main>
+        "#;
+        let tree = pruner.extract_semantic_tree(html);
+        assert!(
+            tree.iter()
+                .all(|e| e.test_id.as_deref() != Some("hidden-btn")),
+            "button inside a hidden subtree must not be extracted"
+        );
+        assert!(
+            tree.iter().all(|e| !e.text.contains("Hidden")),
+            "ancestor text must not leak hidden subtree text"
+        );
+        assert!(
+            tree.iter()
+                .any(|e| e.test_id.as_deref() == Some("visible-btn"))
+        );
     }
 
     #[test]
