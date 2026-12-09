@@ -397,11 +397,19 @@ fn persist_state(path: &Path, state: &StoredState) -> Result<()> {
     let mut file = options
         .open(&staging)
         .map_err(|e| AppError::Workflow(format!("Cannot create job transaction: {e}")))?;
-    file.write_all(&bytes)
+    // The staging file must not outlive a failed write or commit.
+    let committed = file
+        .write_all(&bytes)
         .and_then(|_| file.sync_all())
-        .map_err(|e| AppError::Workflow(format!("Cannot persist job transaction: {e}")))?;
-    std::fs::rename(&staging, path)
-        .map_err(|e| AppError::Workflow(format!("Cannot commit job state: {e}")))?;
+        .map_err(|e| AppError::Workflow(format!("Cannot persist job transaction: {e}")))
+        .and_then(|_| {
+            std::fs::rename(&staging, path)
+                .map_err(|e| AppError::Workflow(format!("Cannot commit job state: {e}")))
+        });
+    if committed.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    committed?;
     let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
     Ok(())
 }
@@ -409,6 +417,25 @@ fn persist_state(path: &Path, state: &StoredState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_persist_removes_staging_and_preserves_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        // A directory at the destination makes the commit rename fail.
+        let path = temp.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("committed"), b"previous").unwrap();
+
+        let result = persist_state(&path, &StoredState::default());
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path.join("committed")).unwrap(), b"previous");
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("state.json")]);
+    }
 
     #[tokio::test]
     async fn test_job_lifecycle_and_deduplication() {

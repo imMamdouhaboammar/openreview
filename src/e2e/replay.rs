@@ -92,12 +92,18 @@ impl ReplayEngine {
         let json = serde_json::to_string_pretty(manifest)
             .map_err(|e| AppError::Workflow(format!("Serialization error: {e}")))?;
 
-        fs::write(&temp_path, json)
-            .map_err(|e| AppError::Workflow(format!("Failed to write temp cache file: {e}")))?;
-
-        fs::rename(&temp_path, &target_path).map_err(|e| {
-            AppError::Workflow(format!("Failed to atomically rename cache file: {e}"))
-        })?;
+        // The staging file must not outlive a failed write or commit.
+        let committed = fs::write(&temp_path, json)
+            .map_err(|e| AppError::Workflow(format!("Failed to write temp cache file: {e}")))
+            .and_then(|_| {
+                fs::rename(&temp_path, &target_path).map_err(|e| {
+                    AppError::Workflow(format!("Failed to atomically rename cache file: {e}"))
+                })
+            });
+        if committed.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        committed?;
 
         Ok(())
     }
@@ -194,6 +200,35 @@ mod tests {
         assert_eq!(
             loaded.steps[0].appeared_anchors[0].normalized_text,
             "Your Cart"
+        );
+    }
+
+    #[test]
+    fn failed_save_removes_staging_and_preserves_destination() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+        let manifest = ReplayManifest {
+            test_name: "checkout_flow".to_string(),
+            initial_route: "/cart".to_string(),
+            recorded_at: "2026-11-03T11:45:00Z".to_string(),
+            steps: vec![],
+        };
+        // A directory at the target path makes the commit rename fail.
+        let target = dir.path().join("checkout_flow.replay.json");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("committed"), b"previous").unwrap();
+
+        let result = engine.save_manifest_atomic(&manifest);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(target.join("committed")).unwrap(), b"previous");
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("checkout_flow.replay.json")]
         );
     }
 
