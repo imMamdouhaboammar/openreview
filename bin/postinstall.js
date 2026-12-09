@@ -1,15 +1,73 @@
 #!/usr/bin/env node
 /** @license MIT · OpenReview Postinstall */
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = join(__dirname, '..');
 const distSkillsDir = existsSync(join(__dirname, 'skills')) ? join(__dirname, 'skills') : join(rootDir, 'skills');
+
+const MANIFEST_NAME = '.openreview-managed.json';
+// Explicit opt-in is the only authorization to replace locally modified files.
+const forceSkillOverwrite = process.env.OPENREVIEW_FORCE_SKILL_OVERWRITE === '1';
+
+function hashFile(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function listBundledFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (path.includes('.git') || path.includes('node_modules') || path.includes('target')) continue;
+    if (entry.isDirectory()) files.push(...listBundledFiles(path));
+    else if (entry.isFile() && entry.name !== MANIFEST_NAME) files.push(path);
+  }
+  return files.sort();
+}
+
+// Ownership-aware copy: a destination file is replaced only when it is absent,
+// already identical, or byte-identical to what a previous install wrote
+// (tracked by hash in the manifest). Anything else is user-managed: preserve
+// it and report the conflict instead of silently destroying local edits.
+function copySkillPreserving(src, dest) {
+  mkdirSync(dest, { recursive: true });
+  const manifestPath = join(dest, MANIFEST_NAME);
+  let previous = {};
+  try {
+    previous = JSON.parse(readFileSync(manifestPath, 'utf-8')).files || {};
+  } catch (_) {
+    // No readable manifest: every differing existing file is treated as user-managed.
+  }
+  const managed = {};
+  const conflicts = [];
+  for (const srcPath of listBundledFiles(src)) {
+    const rel = relative(src, srcPath);
+    const destPath = join(dest, rel);
+    const srcHash = hashFile(srcPath);
+    if (!existsSync(destPath) || (existsSync(destPath) && !statSync(destPath).isFile())) {
+      mkdirSync(dirname(destPath), { recursive: true });
+      cpSync(srcPath, destPath, { force: true });
+      managed[rel] = srcHash;
+      continue;
+    }
+    const destHash = hashFile(destPath);
+    if (destHash === srcHash || forceSkillOverwrite || previous[rel] === destHash) {
+      if (destHash !== srcHash) cpSync(srcPath, destPath, { force: true });
+      managed[rel] = srcHash;
+    } else {
+      conflicts.push(destPath);
+      if (previous[rel]) managed[rel] = previous[rel];
+    }
+  }
+  writeFileSync(manifestPath, `${JSON.stringify({ files: managed }, null, 2)}\n`);
+  return conflicts;
+}
 
 function installAgentSkills() {
   console.log('[OpenReview] Auto-installing agent skills...');
@@ -54,10 +112,11 @@ function installAgentSkills() {
           const src = join(distSkillsDir, skill);
           const dest = join(agent.path, skill);
           if (existsSync(src)) {
-            cpSync(src, dest, {
-              recursive: true,
-              filter: (p) => !p.includes('.git') && !p.includes('node_modules') && !p.includes('target'),
-            });
+            for (const conflictPath of copySkillPreserving(src, dest)) {
+              console.log(
+                `  [CONFLICT] Preserved locally modified ${conflictPath}; set OPENREVIEW_FORCE_SKILL_OVERWRITE=1 to overwrite it.`,
+              );
+            }
           }
         }
         console.log(`  [PASS] Linked skills directly for ${agent.name}.`);
