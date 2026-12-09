@@ -134,6 +134,70 @@ impl ReplayEngine {
         )))
     }
 
+    /// Remove only OpenReview-owned replay artifacts from the cache directory.
+    /// The directory itself, unrelated files, nested directories, symlinks, and
+    /// `.replay.json` files that do not parse as manifests are left intact, so
+    /// pointing `--cache-dir` at a working directory cannot destroy user data.
+    pub fn clean_cache(&self) -> Result<usize> {
+        // symlink_metadata: a symlinked cache path is rejected, never followed.
+        let metadata = match fs::symlink_metadata(&self.cache_dir) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(AppError::Workflow(format!(
+                    "Failed to inspect cache dir {}: {e}",
+                    self.cache_dir.display()
+                )));
+            }
+        };
+        if !metadata.is_dir() {
+            return Err(AppError::Workflow(format!(
+                "Refusing to clean cache: {} is not a directory",
+                self.cache_dir.display()
+            )));
+        }
+
+        let mut removed = 0;
+        let entries = fs::read_dir(&self.cache_dir).map_err(|e| {
+            AppError::Workflow(format!(
+                "Failed to read cache dir {}: {e}",
+                self.cache_dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| AppError::Workflow(format!("Failed to read cache entry: {e}")))?;
+            // DirEntry::file_type does not follow symlinks: links and dirs are preserved.
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            // Owned artifacts: validated replay manifests and their atomic-write temp files.
+            let owned = if name.contains(".replay.tmp.") {
+                true
+            } else if name.ends_with(".replay.json") {
+                fs::read_to_string(entry.path())
+                    .map(|content| serde_json::from_str::<ReplayManifest>(&content).is_ok())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if owned {
+                fs::remove_file(entry.path()).map_err(|e| {
+                    AppError::Workflow(format!(
+                        "Failed to remove cache file {}: {e}",
+                        entry.path().display()
+                    ))
+                })?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     fn manifest_path(&self, test_name: &str) -> PathBuf {
         let safe_name: String = test_name
             .chars()

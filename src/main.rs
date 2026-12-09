@@ -243,11 +243,9 @@ async fn main() -> Result<()> {
                 match action.as_str() {
                     "clean" => {
                         if path.exists() {
-                            std::fs::remove_dir_all(&path).map_err(|e| {
-                                openreview::error::AppError::Workflow(format!(
-                                    "Failed to clean cache: {e}"
-                                ))
-                            })?;
+                            // Only owned replay artifacts are removed; the directory
+                            // and unrelated entries are preserved (see ReplayEngine).
+                            let removed = ReplayEngine::new(path.clone()).clean_cache()?;
                             println!(
                                 "┌──────────────────────────────────────────────────────────────────────────────┐"
                             );
@@ -260,6 +258,10 @@ async fn main() -> Result<()> {
                             let disp_path = format!("{}", path.display());
                             let disp = truncate_with_ellipsis(&disp_path, 69);
                             println!("│  Path: {:<69} │", disp);
+                            println!(
+                                "│  Removed: {:<66} │",
+                                format!("{removed} replay artifacts")
+                            );
                             println!(
                                 "└──────────────────────────────────────────────────────────────────────────────┘"
                             );
