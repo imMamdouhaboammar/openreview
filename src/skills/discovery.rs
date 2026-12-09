@@ -52,14 +52,32 @@ pub async fn discover_skills_in_dir(dir: &Path) -> Vec<SkillMetadata> {
         }
     };
 
+    let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
+        paths.push(entry.path());
+    }
+    // read_dir order is unspecified; sorting makes duplicate-name resolution
+    // below pick the same winner on every filesystem.
+    paths.sort();
+
+    let mut seen_names = HashSet::new();
+    for path in paths {
         if is_plain_path(&path, true).await {
             let skill_file = path.join("SKILL.md");
             if is_plain_path(&skill_file, false).await {
                 match fs::read_to_string(&skill_file).await {
                     Ok(content) => match parse_skill_file(&content) {
-                        Ok(metadata) => skills.push(metadata),
+                        Ok(metadata) => {
+                            if seen_names.insert(metadata.name.to_lowercase()) {
+                                skills.push(metadata);
+                            } else {
+                                warn!(
+                                    "Duplicate skill name '{}' at {}; keeping the first in sorted path order",
+                                    metadata.name,
+                                    skill_file.display()
+                                );
+                            }
+                        }
                         Err(err) => {
                             warn!("Failed to parse skill at {}: {err}", skill_file.display())
                         }
@@ -80,9 +98,14 @@ pub async fn discover_skills(search_paths: &[&Path]) -> Vec<SkillMetadata> {
     for path in search_paths {
         let skills = discover_skills_in_dir(path).await;
         for skill in skills {
-            if !seen_names.contains(&skill.name.to_lowercase()) {
-                seen_names.insert(skill.name.to_lowercase());
+            if seen_names.insert(skill.name.to_lowercase()) {
                 all_skills.push(skill);
+            } else {
+                warn!(
+                    "Skill '{}' in {} is shadowed by an earlier search path",
+                    skill.name,
+                    path.display()
+                );
             }
         }
     }
@@ -94,6 +117,63 @@ pub async fn discover_skills(search_paths: &[&Path]) -> Vec<SkillMetadata> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn write_skill(dir: &Path, subdir: &str, name: &str, description: &str) {
+        let skill_dir = dir.join(subdir);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nbody"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_skill_names_resolve_deterministically_within_a_dir() {
+        // Same case-insensitive name declared by two subdirectories; the
+        // winner must not depend on creation (directory enumeration) order.
+        for create_zzz_first in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (first, second) = if create_zzz_first {
+                ("zzz-skill", "aaa-skill")
+            } else {
+                ("aaa-skill", "zzz-skill")
+            };
+            for subdir in [first, second] {
+                if subdir == "aaa-skill" {
+                    write_skill(root.path(), subdir, "Duplicate", "from-aaa");
+                } else {
+                    write_skill(root.path(), subdir, "duplicate", "from-zzz");
+                }
+            }
+            // A distinct name in the same root is unaffected.
+            write_skill(root.path(), "mid-skill", "Unique", "from-mid");
+
+            let skills = discover_skills(&[root.path()]).await;
+            assert_eq!(skills.len(), 2, "creation zzz first: {create_zzz_first}");
+            let winner = skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("duplicate"))
+                .unwrap();
+            assert_eq!(
+                winner.description, "from-aaa",
+                "creation zzz first: {create_zzz_first}"
+            );
+            assert!(skills.iter().any(|s| s.name == "Unique"));
+        }
+    }
+
+    #[tokio::test]
+    async fn earlier_search_root_still_wins_for_duplicate_names() {
+        let first_root = tempfile::tempdir().unwrap();
+        let second_root = tempfile::tempdir().unwrap();
+        write_skill(first_root.path(), "one", "Shared", "from-first-root");
+        write_skill(second_root.path(), "two", "shared", "from-second-root");
+
+        let skills = discover_skills(&[first_root.path(), second_root.path()]).await;
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].description, "from-first-root");
+    }
 
     #[tokio::test]
     async fn repository_skill_symlinks_cannot_read_outside_workspace() {
