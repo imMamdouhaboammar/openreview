@@ -32,7 +32,7 @@ $$\text{PR Mention / Event} \xrightarrow{\text{HMAC-SHA256 Ingress}} \text{Isola
 | **AUDIT** | Inspect existing repository setup or permissions | Gap report comparing project against OpenReview requirements |
 | **CONFIGURE** | Create or modify configuration settings | Validated `openreview.config.json` and `.env` template |
 | **DEPLOY** | Deploy OpenReview service to production | `docker-compose.yml` or GitHub Actions workflow file |
-| **VERIFY** | Test existing installation against invariants | Deterministic pass/fail report from `verify_openreview.py` |
+| **VERIFY** | Test existing installation against invariants | Deterministic pass/fail/incomplete report from `verify_openreview.py` (missing config or source evidence reports INCOMPLETE, never a pass) |
 
 ---
 

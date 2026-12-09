@@ -145,6 +145,70 @@ class TestOpenReviewSkillEvals(unittest.TestCase):
                 f.write('{"name": "test"}\n')
             self.assertEqual(generate_config.detect_ecosystem(tmpdir), "node")
 
+    def test_eval_cap_07_empty_target_is_incomplete_not_passed(self):
+        """CAP-07: An empty target cannot claim complete verification (Issue #61)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = subprocess.run([sys.executable, self.verify_script, tmpdir], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("RESULT: INCOMPLETE", res.stdout)
+            self.assertNotIn("All invariants verified", res.stdout)
+
+    def test_eval_cap_08_nonexistent_target_is_incomplete_not_passed(self):
+        """CAP-08: A nonexistent target cannot claim complete verification (Issue #61)."""
+        missing = os.path.join(tempfile.gettempdir(), "openreview-definitely-missing-target")
+        res = subprocess.run([sys.executable, self.verify_script, missing], capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("RESULT: INCOMPLETE", res.stdout)
+        self.assertNotIn("All invariants verified", res.stdout)
+
+    def test_eval_cap_09_invalid_config_gets_no_schema_pass(self):
+        """CAP-09: A config with violations must not record a schema PASS (Issue #61)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "openreview.config.json")
+            with open(cfg_path, "w") as f:
+                json.dump({
+                    "version": "1.0.0",
+                    "bot_username": "openreview",
+                    "server": {"host": "0.0.0.0", "port": 3000},
+                    "sandbox": {"driver": "bogus"},
+                    "llm": {"provider": "bogus"}
+                }, f)
+            res = subprocess.run([sys.executable, self.verify_script, tmpdir], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("schema & bounds valid", res.stdout)
+
+    def test_eval_cap_10_malformed_config_gets_no_schema_pass(self):
+        """CAP-10: Malformed JSON and wrong-typed sections get no schema PASS (Issue #61)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "openreview.config.json")
+            with open(cfg_path, "w") as f:
+                f.write("{not valid json")
+            res = subprocess.run([sys.executable, self.verify_script, tmpdir], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("schema & bounds valid", res.stdout)
+
+            with open(cfg_path, "w") as f:
+                json.dump({
+                    "version": "1.0.0",
+                    "bot_username": "openreview",
+                    "server": {"host": "0.0.0.0", "port": 3000},
+                    "sandbox": "docker",
+                    "llm": {"provider": "anthropic"}
+                }, f)
+            res = subprocess.run([sys.executable, self.verify_script, tmpdir], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("schema & bounds valid", res.stdout)
+
+    def test_eval_cap_11_incomplete_config_gets_no_schema_pass(self):
+        """CAP-11: A config missing required properties gets no schema PASS (Issue #61)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "openreview.config.json")
+            with open(cfg_path, "w") as f:
+                json.dump({"version": "1.0.0"}, f)
+            res = subprocess.run([sys.executable, self.verify_script, tmpdir], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("schema & bounds valid", res.stdout)
+
     def test_eval_cap_06_suggestion_block_validator(self):
         """CAP-06: Verify suggestion block format conforms to GitHub markdown spec."""
         valid_suggestion = "```suggestion\nlet x = 42;\n```"
