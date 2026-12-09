@@ -53,6 +53,7 @@ fn create_test_config() -> Config {
         job_api_token: Some("test-secret-with-thirty-two-chars-long".to_string()),
         max_concurrent_jobs: 1,
         max_job_duration_secs: 1800,
+        shutdown_drain_secs: 25,
         sandbox_workspace_dir: "/tmp/test-openreview-sandbox-workspaces".into(),
         host: "127.0.0.1".to_string(),
         port: 3000,
@@ -1516,4 +1517,161 @@ fn invalid_review_admission_configuration_fails_before_startup() {
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains(key));
     }
+}
+
+#[tokio::test]
+async fn controlled_shutdown_drains_jobs_rejects_new_work_and_persists_outcomes() {
+    use openreview::jobs::JobStatus;
+    use openreview::server::serve_until_shutdown;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("jobs.json");
+    let jobs = Arc::new(JobManager::persistent(&path, 2).unwrap());
+    let finished = jobs
+        .create_job(
+            "drain-delivery",
+            "issue_comment",
+            "owner/repo",
+            7,
+            Some(8888),
+            "developer",
+            WorkflowMode::Review,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let stalled = jobs
+        .create_job(
+            "stalled-delivery",
+            "issue_comment",
+            "owner/repo",
+            8,
+            Some(8888),
+            "developer",
+            WorkflowMode::Review,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Mock workflows standing in for the detached webhook job tasks: one
+    // completes inside the drain window, one never finishes on its own.
+    {
+        let jobs = jobs.clone();
+        let id = finished.id.clone();
+        let task_jobs = jobs.clone();
+        jobs.track_task(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = task_jobs
+                .update_status(&id, JobStatus::Completed, None)
+                .await;
+        }));
+    }
+    {
+        let jobs = jobs.clone();
+        let id = stalled.id.clone();
+        let task_jobs = jobs.clone();
+        jobs.track_task(tokio::spawn(async move {
+            let _ = task_jobs.update_status(&id, JobStatus::Running, None).await;
+            std::future::pending::<()>().await;
+        }));
+    }
+
+    let config = create_test_config();
+    let llm: Arc<dyn LlmProvider> = Arc::new(MockLlm::new(vec![]));
+    let sandbox_driver: Arc<dyn SandboxDriver> = Arc::new(LocalSandboxDriver);
+    let coordinator = Arc::new(WorkflowCoordinator::new(
+        config.clone(),
+        llm,
+        sandbox_driver,
+    ));
+    let state = AppState {
+        config,
+        coordinator,
+        metrics: Arc::new(Metrics::new()),
+        jobs: jobs.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_until_shutdown(
+        listener,
+        state,
+        async move {
+            let _ = signal_rx.await;
+        },
+        Duration::from_secs(5),
+    ));
+
+    // The daemon serves until the termination signal arrives.
+    let mut health = String::new();
+    for _ in 0..50 {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect(address).await {
+            let _ = stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.read_to_string(&mut health).await;
+            if health.contains("\"status\":\"ok\"") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        health.contains("\"status\":\"ok\""),
+        "daemon must serve before shutdown: {health}"
+    );
+
+    signal_tx.send(()).unwrap();
+    let interrupted = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("daemon must stop within the drain window")
+        .unwrap()
+        .expect("daemon must shut down cleanly");
+    assert_eq!(interrupted, 1, "only the stalled job is interrupted");
+
+    assert!(
+        jobs.create_job(
+            "late-delivery",
+            "issue_comment",
+            "owner/repo",
+            9,
+            Some(8888),
+            "developer",
+            WorkflowMode::Review,
+        )
+        .await
+        .is_err(),
+        "controlled shutdown must reject new work"
+    );
+    assert_eq!(
+        jobs.get_job(&finished.id).await.unwrap().status,
+        JobStatus::Completed
+    );
+    let stalled_record = jobs.get_job(&stalled.id).await.unwrap();
+    assert_eq!(stalled_record.status, JobStatus::Failed);
+    assert!(
+        stalled_record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("controlled service shutdown"))
+    );
+
+    // Outcomes are durable: a fresh manager over the same store sees them
+    // exactly as the drain persisted them.
+    let reloaded = JobManager::persistent(&path, 2).unwrap();
+    assert_eq!(
+        reloaded.get_job(&finished.id).await.unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        reloaded.get_job(&stalled.id).await.unwrap().status,
+        JobStatus::Failed
+    );
+
+    assert!(
+        tokio::net::TcpStream::connect(address).await.is_err(),
+        "daemon must stop accepting connections after shutdown"
+    );
 }

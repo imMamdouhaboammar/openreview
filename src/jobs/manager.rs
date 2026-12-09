@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, Semaphore};
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -51,6 +52,8 @@ pub struct JobManager {
     state: Arc<Mutex<StoredState>>,
     persistence_path: Option<PathBuf>,
     concurrency_semaphore: Arc<Semaphore>,
+    accepting: AtomicBool,
+    active_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for JobManager {
@@ -67,6 +70,8 @@ impl JobManager {
             state: Arc::new(Mutex::new(StoredState::default())),
             persistence_path: None,
             concurrency_semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            accepting: AtomicBool::new(true),
+            active_tasks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -115,7 +120,72 @@ impl JobManager {
             state: Arc::new(Mutex::new(state)),
             persistence_path: Some(path),
             concurrency_semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            accepting: AtomicBool::new(true),
+            active_tasks: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Begin controlled shutdown: no new jobs are admitted from this point.
+    pub fn begin_shutdown(&self) {
+        self.accepting.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst)
+    }
+
+    /// Track a spawned job task so a controlled shutdown can drain it
+    /// instead of abandoning it mid-flight.
+    pub fn track_task(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.active_tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Give tracked job tasks up to `timeout` to reach a durable outcome,
+    /// abort any stragglers, then persist an explicit interrupted outcome
+    /// for every job still nonterminal. Returns the interrupted count.
+    /// Never re-runs a workflow: interrupted jobs need a fresh request.
+    pub async fn drain(&self, timeout: std::time::Duration) -> usize {
+        self.begin_shutdown();
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut tasks = self.active_tasks.lock().unwrap();
+            std::mem::take(&mut *tasks)
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        for mut handle in handles {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let mut guard = self.state.lock().await;
+        let mut interrupted = 0;
+        for job in guard.jobs.values_mut() {
+            if !matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+            ) {
+                job.status = JobStatus::Failed;
+                job.updated_at = Utc::now();
+                job.error_message = Some(
+                    "Interrupted by controlled service shutdown; new authorized request required"
+                        .into(),
+                );
+                interrupted += 1;
+            }
+        }
+        if interrupted > 0
+            && let Err(e) = self.save(&guard)
+        {
+            // The restart recovery in `persistent` applies the same failed
+            // outcome, so a failed final save never resurrects the job.
+            error!("Cannot persist shutdown drain outcome: {e}");
+        }
+        interrupted
     }
 
     fn save(&self, state: &StoredState) -> Result<()> {
@@ -234,6 +304,11 @@ impl JobManager {
         mode: WorkflowMode,
         review_limits: Option<ReviewQuotaLimits>,
     ) -> Result<Option<JobRecord>> {
+        if !self.is_accepting() {
+            return Err(AppError::Workflow(
+                "Service is shutting down; new jobs are not accepted".into(),
+            ));
+        }
         let mut guard = self.state.lock().await;
         if !delivery_id.is_empty() && guard.deliveries.contains_key(delivery_id) {
             return Ok(None);
@@ -780,6 +855,123 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "old quota reservations must expire"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_tracked_tasks_and_persists_completed_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = Arc::new(JobManager::persistent(&path, 2).unwrap());
+        let job = manager
+            .create_job(
+                "drain-delivery",
+                "issue_comment",
+                "org/repo",
+                7,
+                Some(42),
+                "alice",
+                WorkflowMode::Review,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Mock workflow: finishes shortly after acceptance and persists its
+        // own terminal status, as the webhook job tasks do.
+        let mock = manager.clone();
+        let mock_job = job.id.clone();
+        manager.track_task(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            mock.update_status(&mock_job, JobStatus::Completed, None)
+                .await
+                .unwrap();
+        }));
+
+        let interrupted = manager.drain(std::time::Duration::from_secs(5)).await;
+
+        assert_eq!(
+            interrupted, 0,
+            "finished work must not count as interrupted"
+        );
+        assert_eq!(
+            manager.get_job(&job.id).await.unwrap().status,
+            JobStatus::Completed
+        );
+        let reloaded = JobManager::persistent(&path, 2).unwrap();
+        assert_eq!(
+            reloaded.get_job(&job.id).await.unwrap().status,
+            JobStatus::Completed,
+            "completed outcome must be durable across restart"
+        );
+        assert!(
+            manager
+                .create_job(
+                    "late-delivery",
+                    "issue_comment",
+                    "org/repo",
+                    8,
+                    Some(42),
+                    "alice",
+                    WorkflowMode::Review,
+                )
+                .await
+                .is_err(),
+            "shutdown must reject new work"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_bounds_stalled_tasks_and_persists_interrupted_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = Arc::new(JobManager::persistent(&path, 2).unwrap());
+        let job = manager
+            .create_job(
+                "stalled-delivery",
+                "issue_comment",
+                "org/repo",
+                9,
+                Some(42),
+                "alice",
+                WorkflowMode::Fix,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        manager
+            .update_status(&job.id, JobStatus::Running, None)
+            .await
+            .unwrap();
+        manager.track_task(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+        }));
+
+        let started = std::time::Instant::now();
+        let interrupted = manager.drain(std::time::Duration::from_millis(100)).await;
+
+        assert_eq!(interrupted, 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "drain must respect its deadline instead of waiting forever"
+        );
+        let drained = manager.get_job(&job.id).await.unwrap();
+        assert_eq!(drained.status, JobStatus::Failed);
+        assert!(
+            drained
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("shutdown")),
+            "unfinished work needs an explicit recoverable outcome"
+        );
+        let reloaded = JobManager::persistent(&path, 2).unwrap();
+        let persisted = reloaded.get_job(&job.id).await.unwrap();
+        assert_eq!(persisted.status, JobStatus::Failed);
+        assert!(
+            persisted
+                .error_message
+                .unwrap()
+                .contains("controlled service shutdown"),
+            "the shutdown outcome, not the restart fallback, must be persisted"
         );
     }
 

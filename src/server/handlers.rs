@@ -47,6 +47,16 @@ where
     })?
 }
 
+/// Spawn a webhook job task under the manager's tracking so a controlled
+/// shutdown can drain it instead of abandoning it mid-flight.
+fn spawn_tracked_job<F>(jobs: std::sync::Arc<crate::jobs::JobManager>, future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let handle = tokio::spawn(future);
+    jobs.track_task(handle);
+}
+
 pub async fn webhook_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -185,7 +195,7 @@ pub async fn webhook_handler(
 
                 metrics.active_workflows.fetch_add(1, Ordering::Relaxed);
 
-                tokio::spawn(async move {
+                spawn_tracked_job(jobs.clone(), async move {
                     let sem = jobs.semaphore();
                     let _permit = sem.acquire().await;
                     if !persist_job_status(&jobs, &job_id, JobStatus::Running, None).await {
@@ -353,7 +363,7 @@ pub async fn webhook_handler(
 
                 metrics.active_workflows.fetch_add(1, Ordering::Relaxed);
 
-                tokio::spawn(async move {
+                spawn_tracked_job(jobs.clone(), async move {
                     let sem = jobs.semaphore();
                     let _permit = sem.acquire().await;
                     if !persist_job_status(&jobs, &job_id, JobStatus::Running, None).await {

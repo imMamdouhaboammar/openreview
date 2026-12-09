@@ -34,6 +34,7 @@ pub struct Config {
     pub job_api_token: Option<String>,
     pub max_concurrent_jobs: usize,
     pub max_job_duration_secs: u64,
+    pub shutdown_drain_secs: u64,
     pub sandbox_workspace_dir: String,
     pub host: String,
     pub port: u16,
@@ -202,6 +203,24 @@ impl Config {
                 "MAX_JOB_DURATION_SECS must be between 1 and 86400".into(),
             ));
         }
+        // Default stays inside the Compose stop_grace_period (30s) so the
+        // drain finishes before the container runtime escalates to SIGKILL.
+        let shutdown_drain_secs = match env::var("SHUTDOWN_DRAIN_SECS") {
+            Ok(value) => value.parse::<u64>().map_err(|_| {
+                AppError::Config("SHUTDOWN_DRAIN_SECS must be an integer between 1 and 3600".into())
+            })?,
+            Err(env::VarError::NotPresent) => 25,
+            Err(err) => {
+                return Err(AppError::Config(format!(
+                    "Cannot read SHUTDOWN_DRAIN_SECS: {err}"
+                )));
+            }
+        };
+        if !(1..=3_600).contains(&shutdown_drain_secs) {
+            return Err(AppError::Config(
+                "SHUTDOWN_DRAIN_SECS must be between 1 and 3600".into(),
+            ));
+        }
         let sandbox_workspace_dir = env::var("SANDBOX_WORKSPACE_DIR")
             .unwrap_or_else(|_| "/srv/openreview/workspaces".into());
 
@@ -238,6 +257,7 @@ impl Config {
             job_api_token,
             max_concurrent_jobs,
             max_job_duration_secs,
+            shutdown_drain_secs,
             sandbox_workspace_dir,
             host,
             port,

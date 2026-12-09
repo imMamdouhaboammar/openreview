@@ -12,7 +12,7 @@ use openreview::e2e::truncate_with_ellipsis;
 use openreview::error::{AppError, Result};
 use openreview::llm::create_llm_provider;
 use openreview::sandbox::{DockerSandboxDriver, LocalSandboxDriver, SandboxDriver};
-use openreview::server::{AppState, Metrics, create_router};
+use openreview::server::{AppState, Metrics, serve_until_shutdown, wait_for_termination_signal};
 use openreview::workflow::{WorkflowCoordinator, WorkflowParams};
 
 #[tokio::main]
@@ -351,7 +351,7 @@ async fn main() -> Result<()> {
                 )?),
             };
 
-            let app = create_router(state);
+            let drain_timeout = std::time::Duration::from_secs(state.config.shutdown_drain_secs);
             let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
                 .await
                 .map_err(|e| {
@@ -361,9 +361,14 @@ async fn main() -> Result<()> {
                 })?;
 
             info!("OpenReview-RS listening on http://{host}:{port}");
-            axum::serve(listener, app)
-                .await
-                .map_err(|e| openreview::error::AppError::Internal(format!("Server error: {e}")))?;
+            serve_until_shutdown(
+                listener,
+                state,
+                wait_for_termination_signal(),
+                drain_timeout,
+            )
+            .await?;
+            info!("OpenReview-RS shutdown complete");
         }
         Commands::Review {
             repo,
