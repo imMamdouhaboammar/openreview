@@ -160,15 +160,20 @@ impl ProjectVerifier {
     fn detect_test_commands(dir: &Path) -> Vec<(String, String)> {
         let mut commands = Vec::new();
 
+        // Ecosystems are independent: a polyglot root schedules every applicable suite.
         if dir.join("Cargo.toml").exists() {
             commands.push(("Cargo Test".to_string(), "cargo test".to_string()));
-        } else if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
+        }
+        // Package-manager choice stays single-valued within the JavaScript ecosystem.
+        if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
             commands.push(("Bun Test".to_string(), "bun test".to_string()));
         } else if dir.join("package.json").exists() {
             commands.push(("NPM Test".to_string(), "npm test".to_string()));
-        } else if dir.join("go.mod").exists() {
+        }
+        if dir.join("go.mod").exists() {
             commands.push(("Go Test".to_string(), "go test ./...".to_string()));
-        } else if dir.join("pytest.ini").exists() || dir.join("pyproject.toml").exists() {
+        }
+        if dir.join("pytest.ini").exists() || dir.join("pyproject.toml").exists() {
             commands.push(("Pytest".to_string(), "pytest".to_string()));
         }
 
@@ -370,6 +375,109 @@ mod tests {
         let commands = ProjectVerifier::detect_test_commands(dir.path());
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].0, "Cargo Test");
+    }
+
+    #[test]
+    fn test_detect_mixed_rust_and_js_schedules_both() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        let commands = ProjectVerifier::detect_test_commands(dir.path());
+        let names: Vec<&str> = commands.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Cargo Test", "NPM Test"], "{commands:?}");
+    }
+
+    #[test]
+    fn test_detect_mixed_ecosystems_keep_js_single_valued() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.path().join("bun.lock"), "").unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example").unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+        let commands = ProjectVerifier::detect_test_commands(dir.path());
+        let names: Vec<&str> = commands.iter().map(|(n, _)| n.as_str()).collect();
+        // JS stays single-valued (Bun wins over npm); other ecosystems are independent.
+        assert_eq!(
+            names,
+            vec!["Cargo Test", "Bun Test", "Go Test", "Pytest"],
+            "{commands:?}"
+        );
+    }
+
+    struct PolyglotSandbox {
+        root: tempfile::TempDir,
+        npm_exit_code: i32,
+    }
+
+    #[async_trait]
+    impl SandboxInstance for PolyglotSandbox {
+        async fn run_command(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        async fn run_bash(&self, _: &str) -> Result<CommandOutput> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        async fn run_verification(&self, command: &str) -> Result<CommandOutput> {
+            match command {
+                "cargo test" => Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "running 1 test\ntest result: ok. 1 passed; 0 failed".into(),
+                    stderr: String::new(),
+                }),
+                "npm test" => Ok(CommandOutput {
+                    exit_code: self.npm_exit_code,
+                    stdout: "Tests: 1 passed, 1 total".into(),
+                    stderr: String::new(),
+                }),
+                other => Err(AppError::Sandbox(format!("unexpected command {other}"))),
+            }
+        }
+        async fn read_file(&self, _: &str) -> Result<String> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        async fn write_file(&self, _: &str, _: &str) -> Result<()> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        async fn has_uncommitted_changes(&self) -> Result<bool> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        async fn commit_and_push(&self, _: &str, _: &str) -> Result<()> {
+            Err(AppError::Sandbox("unused".into()))
+        }
+        fn work_dir(&self) -> &Path {
+            self.root.path()
+        }
+    }
+
+    #[tokio::test]
+    async fn polyglot_project_runs_both_suites_and_failing_js_blocks() {
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        let sandbox = PolyglotSandbox {
+            root,
+            npm_exit_code: 1,
+        };
+        let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
+        assert_eq!(report.checks.len(), 2, "{:?}", report.checks);
+        assert!(!report.all_passed);
+        assert_ne!(report.outcome, VerificationOutcome::Passed);
+    }
+
+    #[tokio::test]
+    async fn polyglot_project_passes_when_both_suites_pass() {
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        let sandbox = PolyglotSandbox {
+            root,
+            npm_exit_code: 0,
+        };
+        let report = ProjectVerifier::run_verification(&sandbox).await.unwrap();
+        assert_eq!(report.checks.len(), 2, "{:?}", report.checks);
+        assert!(report.all_passed);
+        assert_eq!(report.outcome, VerificationOutcome::Passed);
     }
 
     #[test]
