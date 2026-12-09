@@ -480,6 +480,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_admission_and_status_update_roll_back_and_recover() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_dir = temp.path().join("store");
+        let path = store_dir.join("state.json");
+        let mgr = JobManager::persistent(&path, 2).unwrap();
+        let job = mgr
+            .create_job(
+                "delivery-1",
+                "issue_comment",
+                "org/repo",
+                2,
+                Some(42),
+                "alice",
+                WorkflowMode::Fix,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Break the store: its directory is replaced by a regular file.
+        std::fs::remove_dir_all(&store_dir).unwrap();
+        std::fs::write(&store_dir, b"blocked").unwrap();
+        assert!(
+            mgr.update_status(&job.id, JobStatus::Completed, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mgr.get_job(&job.id).await.unwrap().status,
+            JobStatus::Received,
+            "a failed terminal write must roll back, not claim completion"
+        );
+        assert!(
+            mgr.create_job(
+                "delivery-2",
+                "issue_comment",
+                "org/repo",
+                3,
+                Some(42),
+                "alice",
+                WorkflowMode::Fix,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(mgr.list_jobs().await.len(), 1);
+
+        std::fs::remove_file(&store_dir).unwrap();
+        mgr.update_status(&job.id, JobStatus::Completed, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.get_job(&job.id).await.unwrap().status,
+            JobStatus::Completed,
+            "the job record must be recoverable once storage returns"
+        );
+    }
+
+    #[tokio::test]
     async fn test_concurrent_registration_creates_one_job() {
         let mgr = Arc::new(JobManager::new(5));
         let mut futures = vec![];

@@ -189,6 +189,20 @@ pub async fn webhook_handler(
                     let sem = jobs.semaphore();
                     let _permit = sem.acquire().await;
                     if !persist_job_status(&jobs, &job_id, JobStatus::Running, None).await {
+                        // Never run side effects for a job whose state cannot
+                        // be recorded; leave a durable terminal outcome instead.
+                        record_job_outcome(
+                            &jobs,
+                            &metrics,
+                            &job_id,
+                            mode,
+                            false,
+                            Some(
+                                "Job status persistence failed before execution started"
+                                    .to_string(),
+                            ),
+                        )
+                        .await;
                         metrics.active_workflows.fetch_sub(1, Ordering::Relaxed);
                         return;
                     }
@@ -226,49 +240,40 @@ pub async fn webhook_handler(
                     {
                         Ok(res) => {
                             if res.success {
-                                persist_job_status(&jobs, &job_id, JobStatus::Completed, None)
-                                    .await;
-                                if mode == WorkflowMode::Fix {
-                                    metrics.fixes_completed.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    metrics.reviews_completed.fetch_add(1, Ordering::Relaxed);
+                                if record_job_outcome(&jobs, &metrics, &job_id, mode, true, None)
+                                    .await
+                                {
+                                    info!(
+                                        "Job {} completed successfully for PR #{}",
+                                        job_id, pr_number
+                                    );
                                 }
-                                info!(
-                                    "Job {} completed successfully for PR #{}",
-                                    job_id, pr_number
-                                );
                             } else {
                                 let err = res.error_message.unwrap_or_else(|| {
                                     "Agent loop terminated with error".to_string()
                                 });
-                                persist_job_status(
+                                record_job_outcome(
                                     &jobs,
+                                    &metrics,
                                     &job_id,
-                                    JobStatus::Failed,
+                                    mode,
+                                    false,
                                     Some(err.clone()),
                                 )
                                 .await;
-                                if mode == WorkflowMode::Fix {
-                                    metrics.fixes_failed.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    metrics.reviews_failed.fetch_add(1, Ordering::Relaxed);
-                                }
                                 warn!("Job {} finished with failure: {}", job_id, err);
                             }
                         }
                         Err(e) => {
-                            persist_job_status(
+                            record_job_outcome(
                                 &jobs,
+                                &metrics,
                                 &job_id,
-                                JobStatus::Failed,
+                                mode,
+                                false,
                                 Some(e.to_string()),
                             )
                             .await;
-                            if mode == WorkflowMode::Fix {
-                                metrics.fixes_failed.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                metrics.reviews_failed.fetch_add(1, Ordering::Relaxed);
-                            }
                             error!("Job {} encountered critical error: {}", job_id, e);
                         }
                     }
@@ -357,6 +362,20 @@ pub async fn webhook_handler(
                     let sem = jobs.semaphore();
                     let _permit = sem.acquire().await;
                     if !persist_job_status(&jobs, &job_id, JobStatus::Running, None).await {
+                        // Never run side effects for a job whose state cannot
+                        // be recorded; leave a durable terminal outcome instead.
+                        record_job_outcome(
+                            &jobs,
+                            &metrics,
+                            &job_id,
+                            mode,
+                            false,
+                            Some(
+                                "Job status persistence failed before execution started"
+                                    .to_string(),
+                            ),
+                        )
+                        .await;
                         metrics.active_workflows.fetch_sub(1, Ordering::Relaxed);
                         return;
                     }
@@ -394,39 +413,33 @@ pub async fn webhook_handler(
                     {
                         Ok(res) => {
                             if res.success {
-                                persist_job_status(&jobs, &job_id, JobStatus::Completed, None)
+                                record_job_outcome(&jobs, &metrics, &job_id, mode, true, None)
                                     .await;
-                                if mode == WorkflowMode::Fix {
-                                    metrics.fixes_completed.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    metrics.reviews_completed.fetch_add(1, Ordering::Relaxed);
-                                }
                             } else {
                                 let err = res.error_message.unwrap_or_else(|| {
                                     "Agent loop terminated with error".to_string()
                                 });
-                                persist_job_status(&jobs, &job_id, JobStatus::Failed, Some(err))
-                                    .await;
-                                if mode == WorkflowMode::Fix {
-                                    metrics.fixes_failed.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    metrics.reviews_failed.fetch_add(1, Ordering::Relaxed);
-                                }
+                                record_job_outcome(
+                                    &jobs,
+                                    &metrics,
+                                    &job_id,
+                                    mode,
+                                    false,
+                                    Some(err),
+                                )
+                                .await;
                             }
                         }
                         Err(e) => {
-                            persist_job_status(
+                            record_job_outcome(
                                 &jobs,
+                                &metrics,
                                 &job_id,
-                                JobStatus::Failed,
+                                mode,
+                                false,
                                 Some(e.to_string()),
                             )
                             .await;
-                            if mode == WorkflowMode::Fix {
-                                metrics.fixes_failed.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                metrics.reviews_failed.fetch_add(1, Ordering::Relaxed);
-                            }
                             error!("Review workflow failed: {e}");
                         }
                     }
@@ -502,13 +515,52 @@ async fn persist_job_status(
     status: JobStatus,
     error: Option<String>,
 ) -> bool {
-    match manager.update_status(id, status, error).await {
-        Ok(()) => true,
-        Err(e) => {
-            error!("Cannot persist job {id} status: {e}");
-            false
+    // Bounded retry: a transient storage failure must not lose a status transition.
+    for attempt in 0..3 {
+        match manager.update_status(id, status, error.clone()).await {
+            Ok(()) => return true,
+            Err(e) => {
+                error!(
+                    "Cannot persist job {id} status (attempt {}): {e}",
+                    attempt + 1
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
+    false
+}
+
+/// Count a terminal outcome in metrics only once it is durably persisted.
+/// On failure the job keeps its previous non-terminal status (recoverable at
+/// restart) and the failure is counted instead of a false completion.
+async fn record_job_outcome(
+    jobs: &crate::jobs::JobManager,
+    metrics: &crate::server::state::Metrics,
+    job_id: &str,
+    mode: WorkflowMode,
+    succeeded: bool,
+    error: Option<String>,
+) -> bool {
+    let status = if succeeded {
+        JobStatus::Completed
+    } else {
+        JobStatus::Failed
+    };
+    if !persist_job_status(jobs, job_id, status, error).await {
+        metrics
+            .job_persistence_failures
+            .fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let counter = match (mode, succeeded) {
+        (WorkflowMode::Fix, true) => &metrics.fixes_completed,
+        (WorkflowMode::Fix, false) => &metrics.fixes_failed,
+        (WorkflowMode::Review, true) => &metrics.reviews_completed,
+        (WorkflowMode::Review, false) => &metrics.reviews_failed,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 fn is_bot_actor(user: &crate::github::types::User, bot_username: &str) -> bool {
@@ -607,6 +659,10 @@ pub async fn metrics_handler(State(state): State<AppState>) -> Response {
     let rev_rejected = state.metrics.reviews_rejected.load(Ordering::Relaxed);
     let fix_completed = state.metrics.fixes_completed.load(Ordering::Relaxed);
     let fix_failed = state.metrics.fixes_failed.load(Ordering::Relaxed);
+    let persistence_failures = state
+        .metrics
+        .job_persistence_failures
+        .load(Ordering::Relaxed);
     let active = state.metrics.active_workflows.load(Ordering::Relaxed);
 
     let metrics_text = format!(
@@ -633,7 +689,10 @@ pub async fn metrics_handler(State(state): State<AppState>) -> Response {
          openreview_fixes_failed_total {}\n\
          # HELP openreview_active_workflows Current active workflows\n\
          # TYPE openreview_active_workflows gauge\n\
-         openreview_active_workflows {}\n",
+         openreview_active_workflows {}\n\
+         # HELP openreview_job_status_persistence_failures_total Terminal job status writes that could not be persisted\n\
+         # TYPE openreview_job_status_persistence_failures_total counter\n\
+         openreview_job_status_persistence_failures_total {}\n",
         uptime,
         webhooks,
         rev_completed,
@@ -641,7 +700,8 @@ pub async fn metrics_handler(State(state): State<AppState>) -> Response {
         rev_rejected,
         fix_completed,
         fix_failed,
-        active
+        active,
+        persistence_failures
     );
 
     (
@@ -817,5 +877,137 @@ mod workflow_panic_tests {
     async fn normal_workflow_result_is_preserved() {
         let result = run_workflow_catching_panics(async { Ok::<u8, AppError>(7) }).await;
         assert_eq!(result.unwrap(), 7);
+    }
+}
+
+#[cfg(test)]
+mod persistence_failure_tests {
+    use super::*;
+    use crate::server::state::Metrics;
+
+    /// Break the job store by replacing its directory with a regular file.
+    fn sabotage(store_dir: &std::path::Path) {
+        std::fs::remove_dir_all(store_dir).unwrap();
+        std::fs::write(store_dir, b"blocked").unwrap();
+    }
+
+    fn restore(store_dir: &std::path::Path) {
+        std::fs::remove_file(store_dir).unwrap();
+    }
+
+    async fn running_job(
+        jobs: &crate::jobs::JobManager,
+        mode: WorkflowMode,
+    ) -> crate::jobs::JobRecord {
+        let job = jobs
+            .create_job(
+                "",
+                "issue_comment",
+                "owner/repo",
+                1,
+                Some(10),
+                "actor",
+                mode,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(persist_job_status(jobs, &job.id, JobStatus::Running, None).await);
+        job
+    }
+
+    #[tokio::test]
+    async fn terminal_outcome_is_not_counted_until_it_is_persisted() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_dir = temp.path().join("store");
+        let path = store_dir.join("state.json");
+        let jobs = crate::jobs::JobManager::persistent(&path, 1).unwrap();
+        let metrics = Metrics::new();
+        let job = running_job(&jobs, WorkflowMode::Review).await;
+
+        sabotage(&store_dir);
+        assert!(
+            !record_job_outcome(&jobs, &metrics, &job.id, WorkflowMode::Review, true, None).await,
+            "outcome must report the persistence failure"
+        );
+        assert_eq!(metrics.reviews_completed.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.job_persistence_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            jobs.get_job(&job.id).await.unwrap().status,
+            JobStatus::Running,
+            "job must stay recoverable, not falsely completed"
+        );
+
+        restore(&store_dir);
+        assert!(
+            record_job_outcome(&jobs, &metrics, &job.id, WorkflowMode::Review, true, None).await
+        );
+        assert_eq!(metrics.reviews_completed.load(Ordering::Relaxed), 1);
+        drop(jobs);
+        let reloaded = crate::jobs::JobManager::persistent(&path, 1).unwrap();
+        assert_eq!(
+            reloaded.get_job(&job.id).await.unwrap().status,
+            JobStatus::Completed,
+            "recovered outcome must be durable on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_running_transition_gets_a_durable_failure_once_store_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_dir = temp.path().join("store");
+        let path = store_dir.join("state.json");
+        let jobs = crate::jobs::JobManager::persistent(&path, 1).unwrap();
+        let metrics = Metrics::new();
+        let job = jobs
+            .create_job(
+                "",
+                "issue_comment",
+                "owner/repo",
+                1,
+                Some(10),
+                "actor",
+                WorkflowMode::Fix,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        sabotage(&store_dir);
+        assert!(!persist_job_status(&jobs, &job.id, JobStatus::Running, None).await);
+        assert!(
+            !record_job_outcome(
+                &jobs,
+                &metrics,
+                &job.id,
+                WorkflowMode::Fix,
+                false,
+                Some("Job status persistence failed before execution started".to_string()),
+            )
+            .await
+        );
+        assert_eq!(metrics.fixes_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.job_persistence_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            jobs.get_job(&job.id).await.unwrap().status,
+            JobStatus::Received
+        );
+
+        restore(&store_dir);
+        assert!(
+            record_job_outcome(
+                &jobs,
+                &metrics,
+                &job.id,
+                WorkflowMode::Fix,
+                false,
+                Some("Job status persistence failed before execution started".to_string()),
+            )
+            .await
+        );
+        assert_eq!(metrics.fixes_failed.load(Ordering::Relaxed), 1);
+        let failed = jobs.get_job(&job.id).await.unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert!(failed.error_message.unwrap().contains("persistence failed"));
     }
 }

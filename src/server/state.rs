@@ -14,6 +14,7 @@ pub struct Metrics {
     pub fixes_completed: AtomicUsize,
     pub fixes_failed: AtomicUsize,
     pub verification_failures: AtomicUsize,
+    pub job_persistence_failures: AtomicUsize,
     pub active_workflows: AtomicUsize,
 }
 
@@ -28,6 +29,7 @@ impl Metrics {
             fixes_completed: AtomicUsize::new(0),
             fixes_failed: AtomicUsize::new(0),
             verification_failures: AtomicUsize::new(0),
+            job_persistence_failures: AtomicUsize::new(0),
             active_workflows: AtomicUsize::new(0),
         }
     }
