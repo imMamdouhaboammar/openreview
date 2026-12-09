@@ -32,10 +32,24 @@ def classify_intent(query: str) -> str:
     return "REVIEW"
 
 
+def _validate_target(repo: Optional[str], pr: Optional[int]) -> Optional[Dict[str, object]]:
+    """Return the plan target object, or raise ValueError on an invalid/partial target."""
+    if repo is None and pr is None:
+        return None
+    if repo is None or pr is None:
+        raise ValueError("target requires both --repo and --pr")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError(f"invalid target repository: {repo!r} (expected owner/name)")
+    if not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0:
+        raise ValueError(f"invalid target PR number: {pr!r} (expected a positive integer)")
+    return {"repo": repo, "pr": pr}
+
+
 def build_dag(mode: str, repo: Optional[str] = None, pr: Optional[int] = None) -> Dict[str, object]:
     """Generate the Directed Acyclic Graph (DAG) for the given mode."""
+    target = _validate_target(repo, pr)
     if mode == "REVIEW":
-        return {
+        dag = {
             "mode": "REVIEW",
             "steps": [
                 {"step": 1, "action": "fetch_diff", "engine": "github_api", "read_only": True},
@@ -47,7 +61,7 @@ def build_dag(mode: str, repo: Optional[str] = None, pr: Optional[int] = None) -
             "publish_permission": "read"
         }
     elif mode == "FIX":
-        return {
+        dag = {
             "mode": "FIX",
             "steps": [
                 {"step": 1, "action": "check_authorization", "required_roles": ["write", "maintain", "admin"]},
@@ -60,7 +74,7 @@ def build_dag(mode: str, repo: Optional[str] = None, pr: Optional[int] = None) -
             "publish_permission": "write"
         }
     elif mode == "INVESTIGATE":
-        return {
+        dag = {
             "mode": "INVESTIGATE",
             "steps": [
                 {"step": 1, "action": "formulate_hypothesis", "tool": "deep_digger_ledger"},
@@ -72,7 +86,7 @@ def build_dag(mode: str, repo: Optional[str] = None, pr: Optional[int] = None) -
             "sandbox": "bounded_oracle_execution"
         }
     else:  # VERIFY_CONFIG
-        return {
+        dag = {
             "mode": "VERIFY_CONFIG",
             "steps": [
                 {"step": 1, "action": "validate_environment_keys", "tool": "openreview verify-config"},
@@ -81,6 +95,9 @@ def build_dag(mode: str, repo: Optional[str] = None, pr: Optional[int] = None) -
             ],
             "sandbox": "host_inspection"
         }
+    if target is not None:
+        dag["target"] = target
+    return dag
 
 
 def main() -> int:
@@ -101,11 +118,17 @@ def main() -> int:
 
     if args.subcommand == "route":
         mode = classify_intent(args.query)
-        dag = build_dag(mode, args.repo, args.pr)
+        try:
+            dag = build_dag(mode, args.repo, args.pr)
+        except ValueError as exc:
+            parser.error(str(exc))
         print(json.dumps({"intent": args.query, "classified_mode": mode, "dag": dag}, indent=2))
         return 0
     elif args.subcommand == "plan":
-        dag = build_dag(args.mode, args.repo, args.pr)
+        try:
+            dag = build_dag(args.mode, args.repo, args.pr)
+        except ValueError as exc:
+            parser.error(str(exc))
         print(json.dumps(dag, indent=2))
         return 0
     else:

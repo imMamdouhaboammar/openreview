@@ -55,6 +55,62 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("check_authorization", actions)
         self.assertIn("verification_gate", actions)
 
+    def test_dag_retains_target(self):
+        dag = build_dag("REVIEW", "owner/repo", 42)
+        self.assertEqual(dag["target"], {"repo": "owner/repo", "pr": 42})
+        other = build_dag("REVIEW", "other/project", 7)
+        self.assertEqual(other["target"], {"repo": "other/project", "pr": 7})
+        self.assertNotEqual(dag, other)
+
+    def test_dag_without_target_omits_target(self):
+        dag = build_dag("REVIEW")
+        self.assertNotIn("target", dag)
+
+    def test_dag_rejects_invalid_target(self):
+        with self.assertRaises(ValueError):
+            build_dag("REVIEW", "not-a-repo", 42)
+        with self.assertRaises(ValueError):
+            build_dag("REVIEW", "owner/repo", 0)
+        with self.assertRaises(ValueError):
+            build_dag("REVIEW", "owner/repo", -3)
+        with self.assertRaises(ValueError):
+            build_dag("REVIEW", "owner/repo")  # repo without pr
+        with self.assertRaises(ValueError):
+            build_dag("REVIEW", None, 42)  # pr without repo
+
+    def _run_cli(self, *argv):
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "orchestrate.py"), *argv],
+            capture_output=True, text=True,
+        )
+
+    def test_cli_plan_retains_distinct_targets(self):
+        import json
+        first = self._run_cli("plan", "REVIEW", "--repo", "owner/repo", "--pr", "42")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self._run_cli("plan", "REVIEW", "--repo", "other/project", "--pr", "7")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(first.stdout)["target"], {"repo": "owner/repo", "pr": 42})
+        self.assertEqual(json.loads(second.stdout)["target"], {"repo": "other/project", "pr": 7})
+        self.assertNotEqual(first.stdout, second.stdout)
+
+    def test_cli_route_retains_target(self):
+        import json
+        result = self._run_cli("route", "review this", "--repo", "owner/repo", "--pr", "42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["dag"]["target"], {"repo": "owner/repo", "pr": 42})
+
+    def test_cli_plan_without_target_omits_target(self):
+        import json
+        result = self._run_cli("plan", "REVIEW")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("target", json.loads(result.stdout))
+
+    def test_cli_plan_rejects_invalid_target(self):
+        result = self._run_cli("plan", "REVIEW", "--repo", "not-a-repo", "--pr", "42")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid target repository", result.stderr)
+
     def test_format_finding_canonical(self):
         finding = format_finding(
             severity="BLOCKER",
