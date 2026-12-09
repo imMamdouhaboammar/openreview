@@ -4,7 +4,7 @@ use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Anchor describing an expected DOM node delta.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,18 +114,29 @@ impl ReplayEngine {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = String>,
     {
-        let deadline = Instant::now() + timeout.unwrap_or(self.default_timeout);
+        // One absolute deadline bounds all awaits below, not just loop iterations.
+        let deadline = tokio::time::Instant::now() + timeout.unwrap_or(self.default_timeout);
         let poll_interval = Duration::from_millis(50);
 
-        while Instant::now() < deadline {
-            let screen_text = current_screen_probe().await;
+        loop {
+            // A probe finishing after the deadline must not be accepted.
+            let screen_text = match tokio::time::timeout_at(deadline, current_screen_probe()).await
+            {
+                Ok(text) => text,
+                Err(_) => break,
+            };
             let normalized = self.normalizer.normalize_text(&screen_text);
 
             if normalized.contains(&expected_anchor.normalized_text) {
                 return Ok(());
             }
 
-            tokio::time::sleep(poll_interval).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Cap the poll sleep so it cannot overshoot the deadline.
+            tokio::time::sleep(poll_interval.min(remaining)).await;
         }
 
         Err(AppError::Workflow(format!(
@@ -224,5 +235,60 @@ mod tests {
             .await;
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_poll_pending_probe_times_out() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        let anchor = ReplayAnchor {
+            role: "status".to_string(),
+            name: None,
+            normalized_text: "Done".to_string(),
+            test_id: None,
+        };
+
+        let start = std::time::Instant::now();
+        // Outer timeout is only a guard; the engine's own deadline must fire first.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.poll_until_anchor_matches(
+                Some(Duration::from_millis(100)),
+                &anchor,
+                std::future::pending::<String>,
+            ),
+        )
+        .await
+        .expect("engine returns before the outer guard");
+
+        assert!(result.is_err(), "pending probe must report expiry");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn test_poll_late_anchor_not_accepted_after_deadline() {
+        let dir = tempdir().unwrap();
+        let engine = ReplayEngine::new(dir.path().to_path_buf());
+
+        let anchor = ReplayAnchor {
+            role: "status".to_string(),
+            name: None,
+            normalized_text: "Done".to_string(),
+            test_id: None,
+        };
+
+        // Probe answers with the anchor text, but only after the deadline.
+        let result = engine
+            .poll_until_anchor_matches(Some(Duration::from_millis(100)), &anchor, || async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                "Done".to_string()
+            })
+            .await;
+
+        assert!(
+            result.is_err(),
+            "anchor arriving after the deadline must not be accepted"
+        );
     }
 }

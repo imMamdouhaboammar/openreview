@@ -207,7 +207,8 @@ async fn test_settlement_oracle_stability() {
                 }
             }
         })
-        .await;
+        .await
+        .expect("settlement succeeds");
 
     assert_eq!(hash, "stable_state_hash");
 }
